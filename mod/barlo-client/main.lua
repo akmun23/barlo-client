@@ -20,8 +20,9 @@ local P = require("barlo_client_profile_guard")
 local json = require("barlo_client_json")
 pcall(P.install_hooks)
 
-local MOD_VERSION = "0.5.2"
+local MOD_VERSION = "0.5.3"
 local ACTION_PROTOCOL = 1
+local SUCCESSOR_PROTOCOL = 2
 local COMMAND_MAX_AGE_MS = 5000
 local ACTION_TIMEOUT_SEC = 120
 
@@ -162,7 +163,7 @@ end
 
 local function write_ack(cmd, ok, err, settled)
   local payload = {
-    protocol = ACTION_PROTOCOL,
+    protocol = cmd and cmd.protocol == SUCCESSOR_PROTOCOL and SUCCESSOR_PROTOCOL or ACTION_PROTOCOL,
     id = (cmd and type(cmd.id) == "number") and cmd.id or 0,
     ok = ok == true,
     settled = settled == true,
@@ -193,7 +194,13 @@ end
 
 local function validate_command(cmd)
   if cmd.__invalid then return false, cmd.__invalid end
-  if cmd.protocol ~= ACTION_PROTOCOL then
+  if cmd.protocol == SUCCESSOR_PROTOCOL then
+    local evidence = B.evidence and B.evidence()
+    if not (type(cmd.expected) == "table" and type(cmd.expected.mod_sig) == "string" and
+            evidence and evidence.version == 1 and evidence.known) then
+      return false, "missing successor signature or run history"
+    end
+  elseif cmd.protocol ~= ACTION_PROTOCOL then
     return false, "unsupported action protocol " .. tostring(cmd.protocol)
   end
   if type(cmd.id) ~= "number" or cmd.id ~= math.floor(cmd.id) then
@@ -231,7 +238,7 @@ local function begin_command(cmd)
     write_ack(cmd, false, why, false)
     return false
   end
-  local pok, prep_or_err = pcall(A.prepare, cmd.action)
+  local pok, prep_or_err = pcall(A.prepare, cmd.action, cmd.protocol == SUCCESSOR_PROTOCOL)
   if not pok then
     remove_file("barlo_cmd.json")
     state.last_cmd_id = cmd.id
@@ -286,6 +293,11 @@ local function step_action(t)
   end
   if act.phase == "pre_settle" then
     if B.quiet >= 3 then
+      if act.cmd.protocol == SUCCESSOR_PROTOCOL and act.pre_sig ~= B.state_signature() then
+        write_ack(act.cmd, false, "game state changed during successor preparation", false)
+        state.act = nil
+        return
+      end
       local ok, err = pcall(A.execute, act.prep)
       if not ok then
         write_ack(act.cmd, false, A.error_text(err), false)
@@ -350,6 +362,7 @@ local function update(dt)
       pcall(read_config)
       pcall(P.install_hooks)
     end
+    if B.install_evidence then pcall(B.install_evidence) end
     if not state.enabled then return end
 
     if t - state.last_ai_marker_check >= 0.1 then

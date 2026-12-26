@@ -1,0 +1,438 @@
+{
+  "version": "research-ordered-public-resource-v7",
+  "limits": [
+    5,
+    20,
+    24
+  ],
+  "actions": [
+    "PLAY",
+    "DISCARD",
+    "SELECT_BLIND",
+    "SKIP_BLIND",
+    "REROLL_BOSS",
+    "CASH_OUT",
+    "END_SHOP",
+    "REROLL",
+    "BUY_0",
+    "BUY_1",
+    "BUY_2",
+    "BUY_3",
+    "BUY_4",
+    "BUY_5",
+    "BUY_6",
+    "BUY_7",
+    "BUY_USE_0",
+    "BUY_USE_1",
+    "BUY_USE_2",
+    "BUY_USE_3",
+    "BUY_USE_4",
+    "BUY_USE_5",
+    "BUY_USE_6",
+    "BUY_USE_7",
+    "REDEEM_0",
+    "REDEEM_1",
+    "REDEEM_2",
+    "REDEEM_3",
+    "OPEN_0",
+    "OPEN_1",
+    "OPEN_2",
+    "OPEN_3",
+    "PICK_0",
+    "PICK_1",
+    "PICK_2",
+    "PICK_3",
+    "PICK_4",
+    "PICK_5",
+    "PICK_6",
+    "PICK_7",
+    "SKIP_PACK",
+    "SELL_JOKER_0",
+    "SELL_JOKER_1",
+    "SELL_JOKER_2",
+    "SELL_JOKER_3",
+    "SELL_JOKER_4",
+    "SELL_JOKER_5",
+    "SELL_JOKER_6",
+    "SELL_JOKER_7",
+    "SELL_JOKER_8",
+    "SELL_JOKER_9",
+    "SELL_JOKER_10",
+    "SELL_JOKER_11",
+    "SELL_JOKER_12",
+    "SELL_JOKER_13",
+    "SELL_JOKER_14",
+    "SELL_JOKER_15",
+    "SELL_JOKER_16",
+    "SELL_JOKER_17",
+    "SELL_JOKER_18",
+    "SELL_JOKER_19",
+    "SELL_CONS_0",
+    "SELL_CONS_1",
+    "SELL_CONS_2",
+    "SELL_CONS_3",
+    "SELL_CONS_4",
+    "SELL_CONS_5",
+    "SELL_CONS_6",
+    "SELL_CONS_7",
+    "SELL_CONS_8",
+    "SELL_CONS_9",
+    "USE_CONS_0",
+    "USE_CONS_1",
+    "USE_CONS_2",
+    "USE_CONS_3",
+    "USE_CONS_4",
+    "USE_CONS_5",
+    "USE_CONS_6",
+    "USE_CONS_7",
+    "USE_CONS_8",
+    "USE_CONS_9",
+    "JOKER_RIGHT_0",
+    "JOKER_RIGHT_1",
+    "JOKER_RIGHT_2",
+    "JOKER_RIGHT_3",
+    "JOKER_RIGHT_4",
+    "JOKER_RIGHT_5",
+    "JOKER_RIGHT_6",
+    "JOKER_RIGHT_7",
+    "JOKER_RIGHT_8",
+    "JOKER_RIGHT_9",
+    "JOKER_RIGHT_10",
+    "JOKER_RIGHT_11",
+    "JOKER_RIGHT_12",
+    "JOKER_RIGHT_13",
+    "JOKER_RIGHT_14",
+    "JOKER_RIGHT_15",
+    "JOKER_RIGHT_16",
+    "JOKER_RIGHT_17",
+    "JOKER_RIGHT_18",
+    "JOKER_FRONT_0",
+    "JOKER_FRONT_1",
+    "JOKER_FRONT_2",
+    "JOKER_FRONT_3",
+    "JOKER_FRONT_4",
+    "JOKER_FRONT_5",
+    "JOKER_FRONT_6",
+    "JOKER_FRONT_7",
+    "JOKER_FRONT_8",
+    "JOKER_FRONT_9",
+    "JOKER_FRONT_10",
+    "JOKER_FRONT_11",
+    "JOKER_FRONT_12",
+    "JOKER_FRONT_13",
+    "JOKER_FRONT_14",
+    "JOKER_FRONT_15",
+    "JOKER_FRONT_16",
+    "JOKER_FRONT_17",
+    "JOKER_FRONT_18",
+    "JOKER_FRONT_19",
+    "JOKER_BACK_0",
+    "JOKER_BACK_1",
+    "JOKER_BACK_2",
+    "JOKER_BACK_3",
+    "JOKER_BACK_4",
+    "JOKER_BACK_5",
+    "JOKER_BACK_6",
+    "JOKER_BACK_7",
+    "JOKER_BACK_8",
+    "JOKER_BACK_9",
+    "JOKER_BACK_10",
+    "JOKER_BACK_11",
+    "JOKER_BACK_12",
+    "JOKER_BACK_13",
+    "JOKER_BACK_14",
+    "JOKER_BACK_15",
+    "JOKER_BACK_16",
+    "JOKER_BACK_17",
+    "JOKER_BACK_18",
+    "JOKER_BACK_19",
+    "REORDER_JOKERS",
+    "PLAY_FLUSH_FIVE",
+    "PLAY_FLUSH_HOUSE",
+    "PLAY_FIVE_OF_A_KIND",
+    "PLAY_STRAIGHT_FLUSH",
+    "PLAY_FOUR_OF_A_KIND",
+    "PLAY_FULL_HOUSE",
+    "PLAY_FLUSH",
+    "PLAY_STRAIGHT",
+    "PLAY_THREE_OF_A_KIND",
+    "PLAY_TWO_PAIR",
+    "PLAY_PAIR",
+    "REORDER_HAND"
+  ],
+  "selectors": [
+    "PLAY",
+    "DISCARD",
+    "USE_CONS_0",
+    "USE_CONS_1",
+    "USE_CONS_2",
+    "USE_CONS_3",
+    "USE_CONS_4",
+    "USE_CONS_5",
+    "USE_CONS_6",
+    "USE_CONS_7",
+    "USE_CONS_8",
+    "USE_CONS_9",
+    "PICK_0",
+    "PICK_1",
+    "PICK_2",
+    "PICK_3",
+    "PICK_4",
+    "PICK_5",
+    "PICK_6",
+    "PICK_7",
+    "REORDER_JOKERS",
+    "PLAY_FLUSH_FIVE",
+    "PLAY_FLUSH_HOUSE",
+    "PLAY_FIVE_OF_A_KIND",
+    "PLAY_STRAIGHT_FLUSH",
+    "PLAY_FOUR_OF_A_KIND",
+    "PLAY_FULL_HOUSE",
+    "PLAY_FLUSH",
+    "PLAY_STRAIGHT",
+    "PLAY_THREE_OF_A_KIND",
+    "PLAY_TWO_PAIR",
+    "PLAY_PAIR",
+    "REORDER_HAND"
+  ],
+  "picks": 24,
+  "flags": 6,
+  "context": [
+    {
+      "name": "tags",
+      "version": "tag-context-v1",
+      "start": 0,
+      "stop": 96
+    },
+    {
+      "name": "run_history",
+      "version": "public-history-v1",
+      "start": 96,
+      "stop": 144
+    },
+    {
+      "name": "seen_discard",
+      "version": "public-discard-v1",
+      "start": 144,
+      "stop": 197
+    },
+    {
+      "name": "source_availability",
+      "version": "tags-history-discard-v1",
+      "start": 197,
+      "stop": 200
+    },
+    {
+      "name": "copy_history",
+      "version": "public-copy-v1",
+      "start": 200,
+      "stop": 250
+    },
+    {
+      "name": "joker_memory",
+      "version": "public-acorn-memory-v1",
+      "start": 250,
+      "stop": 401
+    },
+    {
+      "name": "hidden_slot_marks",
+      "version": "public-hidden-slot-marks-v1",
+      "start": 401,
+      "stop": 658
+    },
+    {
+      "name": "resource_context",
+      "version": "public-resource-v1",
+      "start": 658,
+      "stop": 673
+    }
+  ],
+  "context_columns": 673,
+  "order_proposals": 12,
+  "precision": "fp32",
+  "actor_zones": [
+    [
+      "hand",
+      24
+    ],
+    [
+      "joker",
+      20
+    ],
+    [
+      "consumable",
+      10
+    ],
+    [
+      "shop",
+      8
+    ],
+    [
+      "voucher",
+      4
+    ],
+    [
+      "booster",
+      4
+    ],
+    [
+      "pack",
+      8
+    ],
+    [
+      "unseen_pool",
+      120
+    ],
+    [
+      "held_tag",
+      12
+    ]
+  ],
+  "reorder_mask": false,
+  "obs_hide_face_down": true,
+  "relation_encoding": "first-shown-slot-representative-v1",
+  "ordered_prefix": "public-slot-ordinal-weighted-v1",
+  "deck_encoding": "public-modified-copy-tokens-v1",
+  "fool_center_map": [
+    [
+      0,
+      0
+    ],
+    [
+      1,
+      33
+    ],
+    [
+      2,
+      46
+    ],
+    [
+      3,
+      39
+    ],
+    [
+      4,
+      30
+    ],
+    [
+      5,
+      29
+    ],
+    [
+      6,
+      36
+    ],
+    [
+      7,
+      45
+    ],
+    [
+      8,
+      22
+    ],
+    [
+      9,
+      44
+    ],
+    [
+      10,
+      37
+    ],
+    [
+      11,
+      67
+    ],
+    [
+      12,
+      59
+    ],
+    [
+      13,
+      35
+    ],
+    [
+      14,
+      24
+    ],
+    [
+      15,
+      62
+    ],
+    [
+      16,
+      26
+    ],
+    [
+      17,
+      63
+    ],
+    [
+      18,
+      58
+    ],
+    [
+      19,
+      50
+    ],
+    [
+      20,
+      60
+    ],
+    [
+      21,
+      42
+    ],
+    [
+      22,
+      68
+    ],
+    [
+      31,
+      49
+    ],
+    [
+      32,
+      66
+    ],
+    [
+      33,
+      27
+    ],
+    [
+      34,
+      47
+    ],
+    [
+      35,
+      43
+    ],
+    [
+      36,
+      55
+    ],
+    [
+      37,
+      65
+    ],
+    [
+      38,
+      51
+    ],
+    [
+      39,
+      54
+    ],
+    [
+      40,
+      53
+    ],
+    [
+      41,
+      21
+    ],
+    [
+      42,
+      31
+    ]
+  ]
+}

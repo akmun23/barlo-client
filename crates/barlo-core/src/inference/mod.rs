@@ -8,6 +8,7 @@ pub mod hand_select;
 pub mod ids;
 pub mod observe;
 pub mod policy;
+pub mod successor;
 
 pub use actions::{ActionSchema, action_names, hand_names, sel_verbs};
 pub use decoder::{

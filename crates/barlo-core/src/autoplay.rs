@@ -19,7 +19,10 @@ use crate::{Error, Result};
 /// mod. Bump when the action payload or ack format changes incompatibly.
 pub const ACTION_PROTOCOL_VERSION: u32 = 1;
 
-/// Oldest mod version that can execute every [`PlayAction`].
+/// Ordered commands require the bridge's public-run-v1 evidence.
+pub const SUCCESSOR_ACTION_PROTOCOL: u32 = 2;
+
+/// Oldest mod version that supports the legacy action protocol.
 pub const MIN_ACTION_MOD_VERSION: &str = "0.5.2";
 
 /// Whether a companion-mod version/capability pair supports action commands.

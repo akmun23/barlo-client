@@ -5,8 +5,11 @@
 //! The tensor names in `model.safetensors` are one-to-one with the torch
 //! state dict, so no weight renaming is needed here.
 
+mod successor;
+use super::successor::Inputs;
 use std::collections::HashMap;
 use std::path::Path;
+pub use successor::Successor;
 
 use candle_core::{Device, Tensor};
 use serde::Deserialize;
@@ -289,6 +292,25 @@ fn expected_tensor_shapes(
     Ok(out)
 }
 
+pub(crate) fn successor_shapes(config: &serde_json::Value) -> Result<HashMap<String, Vec<usize>>> {
+    let cfg: ModelConfig = serde_json::from_value(config.clone())?;
+    if config.as_object().is_none_or(|o| o.len() != 7)
+        || config["arch"] != "policy"
+        || !cfg.deck_emb
+        || !(1..=384).contains(&cfg.d_model)
+        || !(1..=8).contains(&cfg.layers)
+        || cfg.heads == 0
+        || !cfg.d_model.is_multiple_of(cfg.heads)
+        || cfg.value_bins != 64
+        || config["value_range"] != serde_json::json!([-2.0, 42.0])
+    {
+        return Err(inf("unsupported successor configuration"));
+    }
+    let mut shapes = expected_tensor_shapes(&cfg, 162, 411, 22, 79, 33)?;
+    successor::add_shapes(&mut shapes, cfg.d_model);
+    Ok(shapes)
+}
+
 impl Policy {
     /// Load `model.json` + `model.safetensors` from a directory.
     pub fn load(dir: &Path) -> Result<Self> {
@@ -326,6 +348,15 @@ impl Policy {
         cfg: ModelConfig,
         schema: ActionSchema,
         safetensors_bytes: &[u8],
+    ) -> Result<Self> {
+        Self::build(cfg, schema, safetensors_bytes, false)
+    }
+
+    fn build(
+        cfg: ModelConfig,
+        schema: ActionSchema,
+        safetensors_bytes: &[u8],
+        successor: bool,
     ) -> Result<Self> {
         if cfg.arch != "policy" {
             return Err(Error::Inference(format!(
@@ -410,6 +441,9 @@ impl Policy {
                 .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            if successor && !data.iter().all(|v| v.is_finite()) {
+                return Err(inf(format!("nonfinite successor tensor {name}")));
+            }
             let shape: Vec<usize> = view.shape().to_vec();
             let tensor = Tensor::from_vec(data, shape, &device).map_err(inf)?;
             weights.insert(name.to_string(), tensor);
@@ -583,8 +617,19 @@ impl Policy {
         let n_deck_hist = 16 * 6 + (N_CENTER as usize + 1) + 6 + 6 + 2;
 
         // Validate every tensor shape derived from the validated config.
-        let expected =
+        let mut expected =
             expected_tensor_shapes(&cfg, n_glob_in, n_deck_hist, n_glob, n_ctx, n_sel_verbs)?;
+        if successor {
+            successor::add_shapes(&mut expected, d_model);
+            for (a, name) in action_names.iter().enumerate() {
+                if successor_sim::balatro::action_name(a).as_ref() != Some(name)
+                    || successor_sim::balatro::sel_verb_index(a)
+                        != usize::try_from(sel_vmap[a]).ok()
+                {
+                    return Err(inf("successor action/selector table mismatch"));
+                }
+            }
+        }
         for (name, shape) in &expected {
             let dims = weights
                 .get(name)
@@ -733,12 +778,49 @@ impl Policy {
                 self.schema.name()
             )));
         }
-        let n_actions = self.action_names.len();
-        let x = input.x();
-        let fwd = self.forward(&x)?;
+        let fwd = self.forward(&input.x(), None)?;
+        let (action, action_logprob) = self.greedy(&input.mask, &fwd)?;
+        let action_prob = action_logprob.exp();
 
+        // Card picks for selection verbs.
+        let vi = self.sel_vmap[action];
+        let mut picks = vec![-1i32; 5];
+        if vi >= 0 {
+            let v = vi as usize;
+            let lo = input.specs[v * 3] as i64;
+            let hi = input.specs[v * 3 + 1] as i64;
+            let elig = input.specs[v * 3 + 2] as i64;
+            if hi >= 0 {
+                let tgt = self.sel_ht[v];
+                picks = self.pick_cards(
+                    &fwd.hand_h,
+                    &fwd.sel_h,
+                    &fwd.joker_h,
+                    &fwd.hand_info,
+                    v,
+                    lo,
+                    hi,
+                    elig,
+                    tgt,
+                    &input.hctx,
+                )?;
+            }
+        }
+
+        Ok(PolicyOutput {
+            action,
+            picks,
+            value: fwd.value,
+            action_logprob,
+            action_prob,
+            logits: fwd.logits,
+        })
+    }
+
+    fn greedy(&self, mask: &[u8], fwd: &ForwardOutput) -> Result<(usize, f32)> {
+        let n_actions = self.action_names.len();
         // Greedy action with the masked distribution.
-        let mask_bool: Vec<bool> = input.mask.iter().map(|&m| m != 0).collect();
+        let mask_bool: Vec<bool> = mask.iter().map(|&m| m != 0).collect();
         let m_jm: Vec<bool> = (0..n_actions)
             .map(|a| mask_bool[a] && self.jmove_mask[a])
             .collect();
@@ -787,45 +869,10 @@ impl Policy {
                 action = a;
             }
         }
-        let action_logprob = combined[action];
-        let action_prob = action_logprob.exp();
-
-        // Card picks for selection verbs.
-        let vi = self.sel_vmap[action];
-        let mut picks = vec![-1i32; 5];
-        if vi >= 0 {
-            let v = vi as usize;
-            let lo = input.specs[v * 3] as i64;
-            let hi = input.specs[v * 3 + 1] as i64;
-            let elig = input.specs[v * 3 + 2] as i64;
-            if hi >= 0 {
-                let tgt = self.sel_ht[v];
-                picks = self.pick_cards(
-                    &fwd.hand_h,
-                    &fwd.sel_h,
-                    &fwd.joker_h,
-                    &fwd.hand_info,
-                    v,
-                    lo,
-                    hi,
-                    elig,
-                    tgt,
-                    &input.hctx,
-                )?;
-            }
-        }
-
-        Ok(PolicyOutput {
-            action,
-            picks,
-            value: fwd.value,
-            action_logprob,
-            action_prob,
-            logits: fwd.logits,
-        })
+        Ok((action, combined[action]))
     }
 
-    fn forward(&self, x: &[f32]) -> Result<ForwardOutput> {
+    fn forward(&self, x: &[f32], successor: Option<&Inputs>) -> Result<ForwardOutput> {
         let d = self.d_model;
         let obs = &x[..x.len() - N_SEL];
         let sel = &x[x.len() - N_SEL..];
@@ -901,7 +948,11 @@ impl Policy {
                 &obs[deck_start + i * N_CARD_FEATURES..deck_start + (i + 1) * N_CARD_FEATURES];
             let present = row[0] > 0.0;
             let ids: Vec<i64> = row.iter().map(|&v| v as i64).collect();
-            let is_special = present && (ids[1] != self.c_base || ids[4] > 0 || ids[5] > 0);
+            let nominal = if row[2] == 14. { 11. } else { row[2].min(10.) };
+            let modified =
+                successor.is_some() && (!(2.0..=14.0).contains(&row[2]) || row[16] != nominal);
+            let is_special =
+                present && (ids[1] != self.c_base || ids[4] > 0 || ids[5] > 0 || modified);
             special[i] = is_special;
             if present && !is_special {
                 let k0 = ids[2].clamp(0, 15) * 6 + ids[3].clamp(0, 5);
@@ -1059,6 +1110,9 @@ impl Policy {
             )));
         }
 
+        if let Some(inputs) = successor {
+            self.add_computed(inputs, &mut seq, &orig_to_seq)?;
+        }
         // Flatten to Tensor (L, d).
         let mut flat = Vec::with_capacity(l * d);
         for t in &seq {
@@ -1249,22 +1303,15 @@ impl Policy {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn pick_cards(
+    fn pick_setup(
         &self,
         hand_h: &[f32],
         sel_h: &[f32],
         joker_h: &[f32],
-        hand_info: &HandInfo,
         verb: usize,
-        lo: i64,
-        hi: i64,
-        elig: i64,
         target: i64,
-        hctx: &[i32],
-    ) -> Result<Vec<i32>> {
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let d = self.d_model;
-        let active = hi >= 0;
         let vh = &sel_h[verb * d..(verb + 1) * d];
 
         // q0 = sel_q(cat([vh, sel_verb(verb)]))
@@ -1302,6 +1349,26 @@ impl Policy {
         let keys =
             self.linear_slice_vec(&items_h, MAX_HAND, d, "sel_k.weight", Some("sel_k.bias"))?;
 
+        Ok((q0, items_h, keys))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_cards(
+        &self,
+        hand_h: &[f32],
+        sel_h: &[f32],
+        joker_h: &[f32],
+        hand_info: &HandInfo,
+        verb: usize,
+        lo: i64,
+        hi: i64,
+        elig: i64,
+        target: i64,
+        hctx: &[i32],
+    ) -> Result<Vec<i32>> {
+        let d = self.d_model;
+        let active = hi >= 0;
+        let (q0, items_h, keys) = self.pick_setup(hand_h, sel_h, joker_h, verb, target)?;
         let mut ok = [false; MAX_HAND];
         for (i, cell) in ok.iter_mut().enumerate() {
             *cell = ((elig >> i) & 1) != 0;

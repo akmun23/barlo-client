@@ -281,7 +281,7 @@ function metaBoxHtml(summary) {
 
 function isRoundEvalState(st) {
   const summary = st && st.summary;
-  return !!(summary && summary.phase === "round_eval");
+  return !!(summary && summary.phase === "round_eval" && !S.dashboard?.successor);
 }
 
 function isControlScreenState(st) {
@@ -332,6 +332,7 @@ function actionCapabilityNotice(state) {
   if (!state || !state.summary) {
     if (state && state.status === "no_game") return "Balatro folder not found. Set it in Setup.";
     if (state && state.status === "error") {
+      if (S.dashboard?.successor && state.error) return state.error;
       return "The state file is unreadable right now. Make sure Balatro is running with the Client Bridge Mod loaded, then try again.";
     }
     if (state && state.status === "missing") {
@@ -1985,7 +1986,8 @@ function playView() {
   if (!summary) {
     const status = state ? state.status : "waiting";
     let title = "Waiting for Balatro";
-    if (status === "error" || status === "missing") title = "Waiting for game state";
+    if (status === "error" && dash.successor && state.error) title = state.error;
+    else if (status === "error" || status === "missing") title = "Waiting for game state";
     else if (status === "no_game") title = "Balatro not found";
     return `${html}<div class="play-layout">
       <div class="play-main">

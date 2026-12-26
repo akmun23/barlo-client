@@ -22,12 +22,27 @@ The app downloads models from the signed registry (`models/registry.json` in
 `model.json` describes the contract and every tensor; `model.safetensors` holds
 the weights.
 
-Two model families are currently supported:
+Released model families include
 
 - `policy` (`barlo-safetensors-v1`, `v2`, `v3`): flat 8,282-float observation,
   fixed action table plus card picker.
 - `entity-policy` (`barlo-safetensors-v4`): token/global/op observation with
   factored op, card, and destination selection.
+
+The unreleased local `successor` format v5 uses `vendor/successor-sim`.
+Its only client extensions are starting with the observed profile locks and
+attaching an already settled game without taking automatic steps. The simulator
+uses the same license as `vendor/antezero-sim/LICENSE`. The bridge adds
+`az.public_run` version 1 to snapshots. It witnesses run creation and records
+numbered actions and permutations, independent of how often the app polls.
+The client replays these through observed transitions, compares the resulting
+physical state against the imported snapshot, and reads public beliefs from
+the replay. No private card face is used to infer a missing action.
+
+The successor shares the flat policy backbone and the validated executable
+action path used for entity models. Its separate input builder and learned
+pointer cover full orders up to 24 positions. The watcher rebuilds the
+observation on a format switch, even when the file is unchanged.
 
 ### Compatibility rules
 
@@ -58,7 +73,11 @@ for the cross-repo contract.
 
 Play mode is opt-in and requires a compatible mod version. Actions are
 validated against the current simulator state and checked by the mod before
-execution. Joker/hand reorder loops and no-op reorders are suppressed.
+execution. Legacy models suppress reorder loops and no-op orders. In v5 the
+simulator permits one hand order and one Joker order per decision, including
+identity permutations. Public-run v1 enables command and acknowledgement
+protocol 2 for these decisions. Older models and control screens keep
+protocol 1. The bridge records each gate even when no card moves.
 
 By default, asking the AI protects the current run's profile progress,
 unlocks, achievements, and stats. The user can opt into counting AI-supported

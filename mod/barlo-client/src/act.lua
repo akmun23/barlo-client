@@ -33,7 +33,7 @@ local function validate_index(v, name)
   return v
 end
 
-local function validate_cards(cards, label)
+local function validate_cards(cards, label, full_order)
   if cards == nil then return {} end
   if type(cards) ~= "table" then fail(label .. " cards must be an array") end
   local out, seen = {}, {}
@@ -46,7 +46,9 @@ local function validate_cards(cards, label)
     seen[v] = true
     out[i] = v
   end
-  if #out > 5 then fail(label .. " cannot select more than 5 cards") end
+  if full_order then
+    if #out < 2 or #out > 24 or #out ~= #G.hand.cards then fail("expected full hand order") end
+  elseif #out > 5 then fail(label .. " cannot select more than 5 cards") end
   return out
 end
 
@@ -116,10 +118,11 @@ local function validate_select_cards(kind, index, cards)
   if requires then validate_forced(cards) end
 end
 
-local function validate_action(a)
+local function validate_action(a, successor)
   if type(a) ~= "table" then fail("action must be a table") end
   local k = a.type
   if type(k) ~= "string" then fail("action.type must be a string") end
+  if successor and (not B.evidence or not B.evidence().known) then fail("missing successor run history") end
   if k == "continue_endless" then
     if not (B.is_win_screen and B.is_win_screen()) then
       fail("continue_endless requires the win screen")
@@ -216,7 +219,7 @@ local function validate_action(a)
     return { action = a, kind = k, needs_settle = false }
   elseif k == "reorder_jokers" then
     local S = G.STATES or {}
-    if not (G.STATE == S.SELECTING_HAND or G.STATE == S.SHOP or G.STATE == S.BLIND_SELECT or is_pack_state()) then
+    if not (G.STATE == S.SELECTING_HAND or G.STATE == S.SHOP or G.STATE == S.BLIND_SELECT or is_pack_state() or (successor and G.STATE == S.ROUND_EVAL)) then
       fail("reorder_jokers is not allowed in this state")
     end
     local n = #(G.jokers and G.jokers.cards or {})
@@ -234,13 +237,14 @@ local function validate_action(a)
       seen[v] = true
       if v ~= i then same = false end
     end
-    if same then fail("jokers are already in the target order") end
+    if successor and n > 20 then fail("too many jokers") end
+    if same and not successor then fail("jokers are already in the target order") end
     return { action = a, kind = k, order = order, needs_settle = false }
   elseif k == "reorder_hand" then
     -- Moves the cards to the front of the hand in this order. It selects
     -- nothing, so a forced card needs no place in it.
-    require_phase("SELECTING_HAND")
-    local cards = validate_cards(a.cards, k)
+    if not (successor and is_pack_state()) then require_phase("SELECTING_HAND") end
+    local cards = validate_cards(a.cards, k, successor)
     if #cards == 0 then fail("reorder_hand requires at least one card") end
     return { action = a, kind = k, cards = cards, needs_settle = false }
   elseif k == "move_joker" then
@@ -334,8 +338,8 @@ end
 -- Validate the action and perform the selection/highlight phase. Returns a
 -- prepared table; if prepared.needs_settle is true, the caller waits for the
 -- game to settle before calling execute().
-function A.prepare(a)
-  local prep = validate_action(a)
+function A.prepare(a, successor)
+  local prep = validate_action(a, successor)
   if type(prep) ~= "table" then fail("action did not produce a prepared move") end
   local k = prep.kind
   if k == "play" then
@@ -347,8 +351,8 @@ function A.prepare(a)
     prep.needs_settle = true
   elseif k == "use" or k == "buy_and_use" or k == "pick" then
     if #prep.cards > 0 then
-      if k == "use" then
-        local c = G.consumeables.cards[prep.index]
+      if k == "use" or (successor and k == "pick") then
+        local c = (k == "use" and G.consumeables or G.pack_cards).cards[prep.index]
         if c and c.config and c.config.center_key == "c_death" then
           prep.cards = apply_death_reorder(prep.cards)
         end
@@ -459,6 +463,7 @@ function A.execute(prep)
   else
     fail("unknown prepared action " .. tostring(k))
   end
+  if B.order_evidence and (k == "reorder_hand" or k == "reorder_jokers") then B.order_evidence(k) end
   if B.note_action then
     B.note_action(is_rearrange(k))
   elseif is_rearrange(k) then

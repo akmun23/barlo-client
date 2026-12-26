@@ -81,6 +81,20 @@ end
 -- does not have) and what the profile keeps out of the pools
 -- (`get_current_pool`): the cards it has not unlocked, and the tags whose
 -- prerequisite it has not discovered.
+local function profile_locks(s)
+  local POOLS = {Joker = true, Tarot = true, Planet = true, Spectral = true, Voucher = true}
+  s.locked = {__array = true}
+  for k, v in pairs(G.P_CENTERS) do
+    if v.unlocked == false and POOLS[v.set] then s.locked[#s.locked+1] = k end
+  end
+  table.sort(s.locked)
+  s.tags_locked = {__array = true}
+  for k, v in pairs(G.P_TAGS) do
+    if v.requires and not (G.P_CENTERS[v.requires] and G.P_CENTERS[v.requires].discovered) then s.tags_locked[#s.tags_locked+1] = k end
+  end
+  table.sort(s.tags_locked)
+end
+
 local function rules_and_profile(s, g)
   local m = {}
   for k, v in pairs(g.modifiers or {}) do
@@ -97,17 +111,7 @@ local function rules_and_profile(s, g)
   local p = g.starting_params -- what of it holds after the run's start (Steamodded adds the limits)
   s.starting_params = {ante_scaling = p.ante_scaling, no_faces = p.no_faces, erratic_suits_and_ranks = p.erratic_suits_and_ranks,
                        play_limit = p.play_limit or json.null, discard_limit = p.discard_limit or json.null}
-  local POOLS = {Joker = true, Tarot = true, Planet = true, Spectral = true, Voucher = true}
-  s.locked = {__array = true}
-  for k, v in pairs(G.P_CENTERS) do
-    if v.unlocked == false and POOLS[v.set] then s.locked[#s.locked+1] = k end
-  end
-  table.sort(s.locked)
-  s.tags_locked = {__array = true}
-  for k, v in pairs(G.P_TAGS) do
-    if v.requires and not (G.P_CENTERS[v.requires] and G.P_CENTERS[v.requires].discovered) then s.tags_locked[#s.tags_locked+1] = k end
-  end
-  table.sort(s.tags_locked)
+  profile_locks(s)
 end
 
 -- What the game may leave nil, written as null: a dump without the key is
@@ -346,6 +350,171 @@ function B.note_action(reorder)
   end
 end
 
+-- Public-run protocol 1. The complete journal travels with each dump so a
+-- restarted reader never depends on the polling interval or an old save.
+local run, start_hook
+local hooks = {}
+local simple = {
+  select_blind = "select", skip_blind = "skip", reroll_boss = "reroll_boss",
+  reroll_shop = "reroll", toggle_shop = "end_shop", cash_out = "cash_out",
+  skip_booster = "skip_pack", sort_hand_suit = "sort 1", sort_hand_value = "sort 0",
+}
+local function record(code)
+  assert(#run.events < 12000)
+  local n = #run.events + 1
+  run.events[n] = {n = n, code = code}
+end
+
+local function position(area, card)
+  for i, c in ipairs(area and area.cards or {}) do
+    if c == card then return i - 1 end
+  end
+end
+
+-- Track physical positions by object identity, never by hidden face.
+local function sync_area(name, area)
+  local cards = area and area.cards or {}
+  local prev = run[name]
+  if prev then
+    assert(#cards == #prev)
+    for i, c in ipairs(cards) do
+      if c ~= prev[i] then
+        local j = i + 1
+        while j <= #prev and prev[j] ~= c do j = j + 1 end
+        assert(j <= #prev)
+        record("move_" .. name .. " " .. (j-1) .. " " .. (i-1))
+        table.insert(prev, i, table.remove(prev, j))
+      end
+    end
+  else
+    run[name] = {unpack(cards)}
+  end
+end
+
+local function profile_key()
+  local s = {}
+  profile_locks(s)
+  return table.concat(s.locked, ",") .. "|" .. table.concat(s.tags_locked, ",")
+end
+
+local function sync()
+  assert(run.game == G.GAME and run.profile == profile_key())
+  sync_area("hand", G.hand)
+  sync_area("joker", G.jokers)
+end
+
+local function targets(c)
+  if c then
+    local cons = c.ability and c.ability.consumeable
+    if c.config.center_key ~= "c_aura" and
+       not (type(cons) == "table" and (cons.max_highlighted or 0) > 0) then return 0 end
+  end
+  local m = 0
+  for _, card in ipairs(G.hand.highlighted) do
+    local pos = assert(position(G.hand, card))
+    assert(pos < 24)
+    m = m + 2^pos
+  end
+  return m
+end
+
+local function code_for(name, e)
+  if simple[name] then return simple[name] end
+  if name == "play_cards_from_highlighted" then return "play " .. targets() end
+  if name == "discard_cards_from_highlighted" then return "discard " .. targets() end
+  local c = assert(e.config.ref_table)
+  if name == "buy_from_shop" then
+    local i = assert(position(G.shop_jokers, c))
+    if e.config.id == "buy_and_use" then return "buy_use " .. i .. " " .. targets(c) end
+    return "buy " .. i
+  elseif name == "sell_card" then
+    local j = position(G.jokers, c)
+    if j then return "sell_joker " .. j end
+    return "sell_consumable " .. assert(position(G.consumeables, c))
+  end
+  local i = position(G.shop_vouchers, c)
+  if i then return "redeem " .. i end
+  i = position(G.shop_booster, c)
+  if i then return "open " .. i end
+  i = position(G.pack_cards, c)
+  if i then return "pick " .. i .. " " .. targets(c) end
+  return "use " .. assert(position(G.consumeables, c)) .. " " .. targets(c)
+end
+
+local function observe(name, e)
+  sync()
+  record(code_for(name, e))
+  run.hand, run.joker = nil, nil
+end
+
+local function hook(name)
+  local original = G.FUNCS[name]
+  if original == hooks[name] then return end
+  if type(original) ~= "function" then
+    if hooks[name] then run = nil end
+    return
+  end
+  if hooks[name] then run = nil end
+  hooks[name] = function(...)
+    if not run or run.inside then return original(...) end
+    local before = run
+    if not pcall(observe, name, ...) then run = nil end
+    before.inside = true
+    local function finish(...)
+      before.inside = false
+      if select(1, ...) == false then run = nil end
+      return ...
+    end
+    return finish(original(...))
+  end
+  G.FUNCS[name] = hooks[name]
+end
+
+function B.install_evidence()
+  if not (G and G.FUNCS and Game and type(Game.start_run) == "function") then return end
+  if Game.start_run ~= start_hook then
+    run = nil
+    local original = Game.start_run
+    start_hook = function(self, args, ...)
+      run = nil
+      local function finish(...)
+        if self == G and G.GAME and not (args and (args.savetext or args.challenge)) then
+          local ok, profile = pcall(profile_key)
+          if ok then run = {game = G.GAME, profile = profile, events = {__array = true}} end
+        end
+        return ...
+      end
+      return finish(original(self, args, ...))
+    end
+    Game.start_run = start_hook
+  end
+  for name in pairs(simple) do hook(name) end
+  for _, name in ipairs({"play_cards_from_highlighted", "discard_cards_from_highlighted",
+                         "use_card", "sell_card", "buy_from_shop"}) do hook(name) end
+end
+
+function B.order_evidence(kind)
+  if not run then return end
+  if not pcall(function()
+    local n = #run.events
+    sync()
+    -- As in the simulator, a Joker move already sets its gate. Only
+    -- an identity permutation needs an extra marker.
+    if kind == "reorder_jokers" then
+      for i = n + 1, #run.events do
+        if run.events[i].code:match("^move_joker ") then return end
+      end
+    end
+    record(kind)
+  end) then run = nil end
+end
+
+function B.evidence()
+  if run and (run.inside or not pcall(sync)) then run = nil end
+  if not run then return {version = 1, known = false} end
+  return {version = 1, known = true, count = #run.events, events = run.events}
+end
+
 function B.state_table()
   local ep = B.rearrange_epoch_key()
   if B.rearrange_epoch ~= nil and B.rearrange_epoch ~= ep then B.rearranges = 0 end
@@ -450,6 +619,7 @@ function B.state_table()
     smods_rng = extra_rng,
     steamodded = false,
     rearranges = B.rearranges or 0,
+    public_run = B.evidence(),
   }
   return s
 end
@@ -468,6 +638,7 @@ function B.state_signature()
     end
     add("|")
   end
+  add(run and #run.events or "unknown")
   add(B.vanilla_state_name())
   add(B.screen() or "")
   add(G.GAME.won and "won" or "")

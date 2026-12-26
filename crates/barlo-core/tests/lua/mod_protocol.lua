@@ -189,3 +189,82 @@ assert(cash_calls == 1, 'cash_out should execute once the game is quiet')
 local ack12 = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
 assert(ack12.ok == true and ack12.id == 12, 'bad quiet ack ' .. files['barlo_cmd_ack.json'])
 print('main protocol ok')
+
+-- A v5 action cannot run on loss of the witnessed history.
+B.evidence = function() return {known=false,version=1} end
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
+for i = 1, 5 do M.update(0.016); time = time + 0.016 end
+local rejected = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
+assert(rejected.id == 13 and rejected.protocol == 2 and not rejected.ok and cash_calls == 1)
+B.evidence = function() return {known=true,version=1} end
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
+for i = 1, 12 do M.update(0.016); time = time + 0.016 end
+local accepted = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
+assert(accepted.id == 14 and accepted.protocol == 2 and accepted.ok and cash_calls == 2)
+
+local act = require("barlo_client_act")
+B.evidence = function() return {known = true} end
+G.hand = area({})
+for i = 1, 24 do G.hand.cards[i] = card("hand", i) end
+G.STATE = G.STATES.TAROT_PACK
+local order = {}
+for i = 1, 24 do order[i] = 25-i end
+assert(not pcall(act.prepare, {type="reorder_hand", cards=order}))
+assert(not pcall(act.prepare, {type="reorder_hand", cards={1,2}}, true))
+act.execute(act.prepare({type="reorder_hand", cards=order}, true))
+for i = 1, 24 do assert(G.hand.cards[i].sort_id == 25-i) end
+G.pack_cards = area({card("c_death", 25)})
+local death = act.prepare({type="pick", index=1, cards={1,3}}, true)
+assert(death.cards[1]==1 and death.cards[2]==2 and G.hand.cards[1].sort_id==22)
+G.STATE = G.STATES.ROUND_EVAL
+G.jokers = area({card("one",1),card("two",2)})
+assert(not pcall(act.prepare, {type="reorder_jokers",order={2,1}}))
+assert(not pcall(act.prepare, {type="reorder_jokers",order={2,2}}, true))
+act.execute(act.prepare({type="reorder_jokers",order={2,1}}, true))
+assert(G.jokers.cards[1].sort_id==2)
+act.execute(act.prepare({type="reorder_jokers",order={1,2}}, true))
+B.evidence = function() return {known = false} end
+assert(not pcall(act.prepare, {type="reorder_jokers",order={2,1}}, true))
+
+-- The run journal is independent of the command protocol and of save data.
+local bridge = dofile('mod/barlo-client/src/state.lua')
+Game = {start_run = function(self) self.GAME = {}; return true, 123 end}
+G = setmetatable({P_CENTERS={}, P_TAGS={}, FUNCS = {}, GAME = {}, hand = area({}), jokers = area({})}, {__index = Game})
+G.FUNCS.select_blind = function() G.hand = area({card('a',1),card('b',2),card('c',3)}) end
+G.FUNCS.play_cards_from_highlighted = function() return 'unchanged' end
+bridge.install_evidence()
+assert(not bridge.evidence().known)
+G:start_run({savetext={}})
+assert(not bridge.evidence().known)
+local ok_start, extra = G:start_run({})
+assert(ok_start and extra == 123 and bridge.evidence().count == 0)
+G.FUNCS.select_blind()
+assert(bridge.evidence().events[1].code == 'select')
+G.hand.cards[1], G.hand.cards[2] = G.hand.cards[2], G.hand.cards[1]
+bridge.order_evidence("reorder_hand")
+G.hand.highlighted = {G.hand.cards[2],G.hand.cards[3]}
+assert(G.FUNCS.play_cards_from_highlighted() == 'unchanged')
+local ev = bridge.evidence()
+assert(ev.count == 4 and ev.events[2].code == 'move_hand 1 0')
+assert(ev.events[3].code == 'reorder_hand' and ev.events[4].code == 'play 6')
+assert(bridge.evidence().count == 4)
+G.hand.cards[1] = card('missing',9)
+assert(not bridge.evidence().known)
+G:start_run({})
+assert(bridge.evidence().count == 0)
+G.jokers = area({card("one",1),card("two",2)})
+G:start_run({})
+assert(bridge.evidence().count == 0)
+G.jokers.cards[1],G.jokers.cards[2] = G.jokers.cards[2],G.jokers.cards[1]
+bridge.order_evidence("reorder_jokers")
+assert(bridge.evidence().count == 1 and bridge.evidence().events[1].code == "move_joker 1 0")
+G:start_run({})
+assert(bridge.evidence().count == 0)
+bridge.order_evidence("reorder_jokers")
+assert(bridge.evidence().count == 1 and bridge.evidence().events[1].code == "reorder_jokers")
+G.P_CENTERS.changed = {set="Joker", unlocked=false}
+assert(not bridge.evidence().known)
+G:start_run({})
+G.FUNCS.select_blind = nil
+bridge.install_evidence()
+assert(not bridge.evidence().known)

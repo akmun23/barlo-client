@@ -7,6 +7,7 @@ description = "Core library for the Barlo desktop client: game state, observatio
 
 [dependencies]
 sim = { path = "../../vendor/antezero-sim" }
+successor-sim = { path = "../../vendor/successor-sim" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

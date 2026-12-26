@@ -8,7 +8,8 @@ use super::actions::{N_ACTIONS, N_SEL_VERBS, action_names, is_reorder, sel_verbs
 use super::decoder::{FriendlyAction, StateSummary, decode_action, decode_state};
 use super::entity::{EntityConfig, EntityInput, EntityPolicy, decode_entity_action};
 use super::observe::{OBS_LEN, PolicyInput, SEL_LEN};
-use super::policy::{Policy, PolicyOutput};
+use super::policy::{Policy, PolicyOutput, Successor};
+use super::successor::Inputs;
 use crate::autoplay::ReorderMemory;
 use crate::compat::ModelManifest;
 use crate::{Error, Result};
@@ -58,6 +59,7 @@ pub trait InferenceEngine: Send + Sync {
 /// The CPU `candle` implementation, dispatching by manifest architecture.
 enum EngineKind {
     Flat(Box<Policy>),
+    Successor(Box<Successor>),
     Entity(Box<EntityPolicy>),
 }
 
@@ -69,12 +71,95 @@ impl CandleEngine {
     pub fn load(model_dir: &std::path::Path) -> Result<Self> {
         let manifest_bytes = std::fs::read(model_dir.join("model.json"))?;
         let manifest = ModelManifest::parse_bytes(&manifest_bytes)?;
-        let kind = if manifest.arch.id == crate::compat::ARCH_ENTITY_ID {
+        let kind = if manifest.format == crate::compat::FORMAT_V5 {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(model_dir.join("model.safetensors"))?;
+            let raw: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+            let st = &raw["safetensors"];
+            if st["bytes"] != bytes.len() || st["sha256"] != format!("{:x}", Sha256::digest(&bytes))
+            {
+                return Err(Error::Model(
+                    "successor weights hash or size mismatch".into(),
+                ));
+            }
+            manifest.validate_safetensors(&bytes)?;
+            EngineKind::Successor(Box::new(Successor::build(
+                serde_json::from_value(manifest.config)?,
+                &bytes,
+            )?))
+        } else if manifest.arch.id == crate::compat::ARCH_ENTITY_ID {
             EngineKind::Entity(Box::new(EntityPolicy::load(model_dir)?))
         } else {
             EngineKind::Flat(Box::new(Policy::load(model_dir)?))
         };
         Ok(Self { kind })
+    }
+
+    pub fn is_successor(&self) -> bool {
+        matches!(self.kind, EngineKind::Successor(_))
+    }
+
+    pub fn recommend_successor(
+        &self,
+        dump: &serde_json::Value,
+        model_id: &str,
+        display: &str,
+    ) -> Result<Recommendation> {
+        let EngineKind::Successor(model) = &self.kind else {
+            return Err(Error::Inference("expected successor model".into()));
+        };
+        let start = std::time::Instant::now();
+        let x = Inputs::from_dump(dump)?;
+        let out = model.predict(&x)?;
+        let (mut state, action, play) = Self::decode_successor(&x, out.action, &out.picks_clean())?;
+        state.last_tarot_planet = dump["last_tarot_planet"]
+            .as_str()
+            .map(super::decoder::pretty_key);
+        Ok(Recommendation {
+            action_index: out.action,
+            action,
+            confidence: out.action_prob,
+            value: Some(out.value),
+            state,
+            model_id: model_id.into(),
+            model_display_name: display.into(),
+            inference_ms: start.elapsed().as_secs_f64() * 1000.,
+            illegal: false,
+            alternate_action: None,
+            entity_action: Some(EntityActionInfo { play }),
+        })
+    }
+
+    pub(crate) fn decode_successor(
+        x: &Inputs,
+        index: usize,
+        picks: &[i32],
+    ) -> Result<(StateSummary, FriendlyAction, crate::autoplay::PlayAction)> {
+        let input = x.display_input();
+        let mut state = decode_state(&input);
+
+        // PLAY and Death place locked cards explicitly. DISCARD and other
+        // targeted consumables omit them from the pointer. Untargeted
+        // actions must never inherit the current hand selection.
+        let spec = successor_sim::balatro::sel_verb_index(index)
+            .map(|v| x.specs[v])
+            .filter(|s| s[1] >= 0);
+        if spec.is_some() {
+            if !x.pointer_facts(index, picks)?.allow[24] {
+                return Err(Error::Inference("incomplete successor picks".into()));
+            }
+        } else if !picks.is_empty() {
+            return Err(Error::Inference("unexpected successor picks".into()));
+        }
+        let forced = std::mem::take(&mut state.forced);
+        if spec.is_some_and(|s| s[2] & x.forced() == 0) {
+            state.forced.clone_from(&forced);
+        }
+        let action = decode_action(index, picks, &state)?;
+        state.forced = forced;
+        state.highlighted = picks.iter().map(|&p| p as usize).collect();
+        let play = crate::autoplay::plan_action(index, &action, &state, &input)?;
+        Ok((state, action, play))
     }
 
     pub fn is_entity(&self) -> bool {
@@ -84,21 +169,21 @@ impl CandleEngine {
     pub fn entity_config(&self) -> Option<&EntityConfig> {
         match &self.kind {
             EngineKind::Entity(p) => Some(p.config()),
-            EngineKind::Flat(_) => None,
+            _ => None,
         }
     }
 
     pub fn policy(&self) -> &Policy {
         match &self.kind {
             EngineKind::Flat(p) => p.as_ref(),
-            EngineKind::Entity(_) => panic!("entity model has no flat policy"),
+            _ => panic!("selected model has no flat policy"),
         }
     }
 
     pub fn predict_entity(&self, input: &EntityInput) -> Result<super::entity::EntityOutput> {
         match &self.kind {
             EngineKind::Entity(p) => p.predict(input),
-            EngineKind::Flat(_) => Err(Error::Inference(
+            _ => Err(Error::Inference(
                 "selected model is not an entity-policy model".into(),
             )),
         }
@@ -281,6 +366,9 @@ impl InferenceEngine for CandleEngine {
     fn predict(&self, input: &PolicyInput) -> Result<PolicyOutput> {
         match &self.kind {
             EngineKind::Flat(policy) => policy.predict(&input.for_schema(policy.schema())?),
+            EngineKind::Successor(_) => Err(Error::Inference(
+                "successor requires public-run evidence".into(),
+            )),
             EngineKind::Entity(_) => Err(Error::Inference(
                 "entity-policy model requires EntityInput".into(),
             )),

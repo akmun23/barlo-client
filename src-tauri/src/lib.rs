@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barlo_core::autoplay::{
     ACTION_PROTOCOL_VERSION, ActionAck, ActionCommand, ExpectedState, PlayAction, ReorderMemory,
-    cash_out_move, mod_supports_actions, plan_recommendation,
+    SUCCESSOR_ACTION_PROTOCOL, cash_out_move, mod_supports_actions, plan_recommendation,
 };
 use barlo_core::game::install::{
     CleanupReport, InstallReport, LOVELY_VERSION, MOD_VERSION, ModHealth,
@@ -159,6 +159,7 @@ struct HelperSetupRuntime {
 
 #[derive(Clone)]
 struct Latest {
+    successor: bool,
     seq: u64,
     ts: u64,
     profile: Option<String>,
@@ -215,6 +216,7 @@ enum PlayMode {
 
 #[derive(Clone, Debug)]
 struct InFlight {
+    protocol: u32,
     id: u64,
     expected_fingerprint: String,
     sent_ms: u64,
@@ -1059,6 +1061,7 @@ struct HelperSetupStatus {
 
 #[derive(Serialize)]
 struct Dashboard {
+    successor: bool,
     paths: Option<GamePaths>,
     mod_health: Option<ModHealth>,
     helper_setup: HelperSetupStatus,
@@ -1507,7 +1510,11 @@ fn send_action_command(
     ctl.next_id += 1;
     let now = now_ms();
     let command = ActionCommand {
-        protocol: ACTION_PROTOCOL_VERSION,
+        protocol: if latest.successor && latest.input.is_some() {
+            SUCCESSOR_ACTION_PROTOCOL
+        } else {
+            ACTION_PROTOCOL_VERSION
+        },
         id,
         ts_ms: now,
         action: action.clone(),
@@ -1521,6 +1528,7 @@ fn send_action_command(
     };
     write_json_atomic(&command_path(paths), &command)?;
     ctl.in_flight = Some(InFlight {
+        protocol: command.protocol,
         id,
         expected_fingerprint: latest.fingerprint.clone(),
         sent_ms: now,
@@ -1619,7 +1627,9 @@ fn execute_cycle(
         .as_ref()
         .ok_or_else(|| "No model observation for this screen.".to_string())?;
 
-    let (play_action, label, context) = if latest.summary.phase == "round_eval" {
+    let (play_action, label, context) = if latest.successor != successor_selected(inner) {
+        return Err("Waiting for observation for selected model".into());
+    } else if latest.summary.phase == "round_eval" && !latest.successor {
         let plan = cash_out_move(&latest.summary, input).map_err(|e| e.to_string())?;
         (
             plan.play,
@@ -1681,6 +1691,10 @@ fn autoplay_tick(inner: &Arc<Inner>) {
                     "settled": ack.settled,
                 }),
             );
+            if flight.protocol == SUCCESSOR_ACTION_PROTOCOL && ack.protocol != flight.protocol {
+                autoplay_fail(inner,&mut ctl,"The bridge did not acknowledge the successor protocol. Repair it in Setup and restart Balatro.".into());
+                return;
+            }
             if ack.ok {
                 flight.ack_received = true;
                 if !flight.post_state_seen {
@@ -1717,7 +1731,11 @@ fn autoplay_tick(inner: &Arc<Inner>) {
             flight.post_state_seen = true;
         }
         let elapsed = now.saturating_sub(flight.sent_ms);
-        if !flight.ack_received && elapsed > 8000 && flight.post_state_seen {
+        if flight.protocol == ACTION_PROTOCOL_VERSION
+            && !flight.ack_received
+            && elapsed > 8000
+            && flight.post_state_seen
+        {
             inner.log.log(
                 "warn",
                 &format!(
@@ -1842,6 +1860,13 @@ fn autoplay_loop(inner: Arc<Inner>) {
     }
 }
 
+fn successor_selected(inner: &Inner) -> bool {
+    let registry = inner.registry.lock().ok().and_then(|r| r.clone());
+    let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    effective_selection(&inner.store, &settings, registry.as_ref())
+        .is_some_and(|(id, rev, _, _)| inner.store.is_successor_revision(&id, &rev))
+}
+
 fn watcher_loop(inner: Arc<Inner>) {
     let mut watcher: Option<(PathBuf, StateWatcher)> = None;
     while !inner.shutdown.load(Ordering::Relaxed) {
@@ -1867,6 +1892,8 @@ fn watcher_loop(inner: Arc<Inner>) {
                     watcher = Some((state_path.clone(), StateWatcher::new(state_path)));
                 }
                 let (_, w) = watcher.as_mut().expect("watcher just created");
+                let successor = successor_selected(&inner);
+                w.set_successor(successor);
                 match w.poll() {
                     WatchEvent::Missing => {
                         set_watch(inner.as_ref(), "missing", None);
@@ -1909,6 +1936,9 @@ fn watcher_loop(inner: Arc<Inner>) {
                                 } else {
                                     Err(format!("unknown control screen {screen:?}"))
                                 }
+                            } else if successor {
+                                // Already validated by the successor packet builder, including 24-wide specs.
+                                Ok(input.clone())
                             } else if let Some(input) = input.as_ref() {
                                 validate_input(input)
                                     .map(|_| Some(input.clone()))
@@ -1920,6 +1950,9 @@ fn watcher_loop(inner: Arc<Inner>) {
                                 )
                             };
                         if let Err(e) = validation {
+                            if successor && let Ok(mut l) = inner.latest.lock() {
+                                *l = None;
+                            }
                             set_watch(inner.as_ref(), "error", Some(e));
                         } else {
                             let (summary, input_opt, fingerprint, decision_fingerprint) =
@@ -1937,10 +1970,12 @@ fn watcher_loop(inner: Arc<Inner>) {
                                     let input = input.expect("validated input");
                                     let mut summary = decode_state(&input);
                                     summary.last_tarot_planet = envelope.last_tarot_planet();
-                                    apply_identifiable_face_down_jokers(
-                                        &mut summary,
-                                        &envelope.state,
-                                    );
+                                    if !successor {
+                                        apply_identifiable_face_down_jokers(
+                                            &mut summary,
+                                            &envelope.state,
+                                        );
+                                    }
                                     let mut hasher =
                                         std::collections::hash_map::DefaultHasher::new();
                                     for v in &input.obs {
@@ -1952,8 +1987,15 @@ fn watcher_loop(inner: Arc<Inner>) {
                                     input.mask.hash(&mut hasher);
                                     input.specs.hash(&mut hasher);
                                     input.hctx.hash(&mut hasher);
+                                    if successor {
+                                        envelope.state["az"]["public_run"].hash(&mut hasher);
+                                    }
                                     let fingerprint = format!("{:016x}", hasher.finish());
-                                    let decision_fingerprint = decision_fingerprint(&input);
+                                    let decision_fingerprint = if successor {
+                                        fingerprint.clone()
+                                    } else {
+                                        decision_fingerprint(&input)
+                                    };
                                     (summary, Some(input), fingerprint, decision_fingerprint)
                                 };
                             let previous_key =
@@ -1962,6 +2004,7 @@ fn watcher_loop(inner: Arc<Inner>) {
                                 });
                             let new_key = (envelope.seq, fingerprint.clone());
                             let latest = Latest {
+                                successor,
                                 seq: envelope.seq,
                                 ts: envelope.ts,
                                 profile: envelope.profile.clone(),
@@ -2012,6 +2055,9 @@ fn watcher_loop(inner: Arc<Inner>) {
                         }
                     }
                     WatchEvent::Error(msg) => {
+                        if successor && let Ok(mut l) = inner.latest.lock() {
+                            *l = None;
+                        }
                         set_watch(inner.as_ref(), "error", Some(msg));
                     }
                 }
@@ -2245,6 +2291,9 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             .unwrap_or_else(|_| "waiting".into()),
         watch_error: inner.watch_error.lock().ok().and_then(|e| e.clone()),
         models: cards,
+        successor: selection
+            .as_ref()
+            .is_some_and(|(id, rev, _, _)| inner.store.is_successor_revision(id, rev)),
         selected_model: selection.as_ref().map(|s| s.0.clone()),
         selected_revision: selection.as_ref().map(|s| s.1.clone()),
         pending_updates: inner
@@ -2970,13 +3019,13 @@ fn recommend_for_latest(
     };
 
     let old_input = latest.input.as_ref();
-    if engine.is_entity() && old_input.is_none() {
+    if engine.is_successor() != latest.successor {
         return Err((
-            "control_screen".into(),
-            "No model recommendation is available on this screen.".into(),
+            "stale".into(),
+            "Waiting for observation for selected model".into(),
         ));
     }
-    if !engine.is_entity() && old_input.is_none() {
+    if old_input.is_none() {
         return Err((
             "control_screen".into(),
             "No model recommendation is available on this screen.".into(),
@@ -2985,7 +3034,9 @@ fn recommend_for_latest(
     // Asking the model for a recommendation is enough to mark the run as
     // AI-supported; the companion mod protects the profile immediately.
     mark_ai_used(inner);
-    let recommendation = if engine.is_entity() {
+    let recommendation = if engine.is_successor() {
+        engine.recommend_successor(&latest.state, &model_id, &display)
+    } else if engine.is_entity() {
         let cfg = engine.entity_config().ok_or_else(|| {
             (
                 "inference_failed".to_string(),
@@ -3084,6 +3135,8 @@ fn ask_barlo(state: State<'_, AppState>) -> AskResponse {
                     "No game state yet. Start a run in Balatro with the Client Bridge Mod installed."
                         .into()
                 }
+                "error" if successor_selected(inner) => inner.watch_error.lock().ok()
+                    .and_then(|e|e.clone()).unwrap_or_else(||"Waiting for successor run evidence.".into()),
                 "error" => {
                     "The state file is unreadable right now; waiting for the game to update it."
                         .into()
@@ -3378,7 +3431,12 @@ fn import_local_model_inner(inner: &Inner, path: &str) -> Result<InstalledModel,
     };
     let sha = barlo_core::game::backup::sha256_file(&weights_path).map_err(|e| e.to_string())?;
     let model_id = format!("local-{folder}");
-    let revision = format!("local-{}", &sha[..12.min(sha.len())]);
+    let revision = if cfg["format"] == barlo_core::compat::FORMAT_V5 {
+        let schema = barlo_core::game::backup::sha256_bytes(cfg_text.as_bytes());
+        format!("local-{}-{}", &sha[..12], &schema[..12])
+    } else {
+        format!("local-{}", &sha[..12.min(sha.len())])
+    };
     let installed = inner
         .store
         .install_local_dir(&model_id, &revision, &src, &display)

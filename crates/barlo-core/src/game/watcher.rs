@@ -99,6 +99,9 @@ pub fn is_supported_version(version: Option<&str>) -> bool {
 /// Parse the bytes of a state file into an envelope + optional policy inputs
 /// (control screens such as the win screen/game over have no observation).
 pub fn parse_state_bytes(bytes: &[u8]) -> Result<(StateEnvelope, Option<PolicyInput>)> {
+    parse_for_model(bytes, false)
+}
+fn parse_for_model(bytes: &[u8], successor: bool) -> Result<(StateEnvelope, Option<PolicyInput>)> {
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(Error::StateFile(format!(
             "state file is {} bytes (limit {MAX_STATE_BYTES})",
@@ -195,6 +198,8 @@ pub fn parse_state_bytes(bytes: &[u8]) -> Result<(StateEnvelope, Option<PolicyIn
     };
     let input = if envelope.screen.is_some() {
         None
+    } else if successor {
+        Some(crate::inference::successor::Inputs::from_dump(&envelope.state)?.display_input())
     } else {
         Some(observation_from_dump_with_config(
             &envelope.state,
@@ -229,6 +234,7 @@ pub fn read_state_file(state_path: &Path) -> Result<Option<(StateEnvelope, Optio
 
 /// Stateful poller with `seq` tracking and bounded retry on corrupt files.
 pub struct StateWatcher {
+    successor: bool,
     state_path: PathBuf,
     last_sig: Option<u64>,
     last_seq: Option<u64>,
@@ -240,6 +246,7 @@ impl StateWatcher {
     pub fn new(state_path: impl Into<PathBuf>) -> Self {
         Self {
             state_path: state_path.into(),
+            successor: false,
             last_sig: None,
             last_seq: None,
             consecutive_errors: 0,
@@ -257,6 +264,12 @@ impl StateWatcher {
         self.consecutive_errors = 0;
     }
 
+    pub fn set_successor(&mut self, successor: bool) {
+        if self.successor != successor {
+            self.reset();
+            self.successor = successor;
+        }
+    }
     pub fn poll(&mut self) -> WatchEvent {
         self.poll_at(std::time::SystemTime::now())
     }
@@ -283,7 +296,7 @@ impl StateWatcher {
         if self.last_sig == Some(sig) {
             return WatchEvent::Unchanged;
         }
-        match parse_state_bytes(&bytes) {
+        match parse_for_model(&bytes, self.successor) {
             Ok((envelope, input)) => {
                 if let Some(prev) = self.last_seq
                     && envelope.seq != 0
@@ -300,6 +313,10 @@ impl StateWatcher {
                     input,
                     stale,
                 }
+            }
+            Err(e) if self.successor => {
+                self.last_sig = None;
+                WatchEvent::Error(e.to_string())
             }
             Err(e) => self.error(e.to_string()),
         }

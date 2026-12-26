@@ -292,6 +292,9 @@ impl ModelEntry {
             );
         }
         let format = self.format.as_deref().unwrap_or_default();
+        if format == crate::compat::FORMAT_V5 {
+            return Some("Successor is unreleased and unavailable in the registry.".into());
+        }
         if supported_format(format).is_err() {
             return Some(format!(
                 "This model uses unsupported format {format:?} — update Barlo Client."

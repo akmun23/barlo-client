@@ -89,6 +89,17 @@ impl ModelStore {
             .join(sanitize(revision))
     }
 
+    pub fn is_successor_revision(&self, model_id: &str, revision: &str) -> bool {
+        std::fs::read(self.revision_dir(model_id, revision).join(READY_MARKER))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ReadyMarker>(&b).ok())
+            .is_some_and(|m| {
+                m.model_id == model_id
+                    && m.revision == revision
+                    && m.format == crate::compat::FORMAT_V5
+            })
+    }
+
     /// Cheap readiness check: ready marker exists and matches the expected
     /// identity, files exist, and sizes agree with the marker. Full SHA-256
     /// verification happens in [`ModelStore::verify_ready_revision`] before a
@@ -838,6 +849,17 @@ mod tests {
             hf_repo: "nickzltk/barlo".into(),
             models,
         }
+    }
+
+    #[test]
+    fn successor_is_local_only() {
+        let reg = registry_for(b"weights", b"manifest", crate::compat::FORMAT_V5);
+        assert!(
+            reg.models["barlo-green"]
+                .unavailable_reason()
+                .unwrap()
+                .contains("unreleased")
+        );
     }
 
     fn serve_paths(

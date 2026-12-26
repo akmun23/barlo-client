@@ -29,6 +29,15 @@ pub const FORMAT_V2: &str = "barlo-safetensors-v2";
 pub const FORMAT_V3: &str = "barlo-safetensors-v3";
 pub const FORMAT_V4: &str = "barlo-safetensors-v4";
 
+pub const FORMAT_V5: &str = "barlo-safetensors-v5";
+const SUCCESSOR_FEATURES: [&str; 5] = [
+    "computed-v1",
+    "public-context-673-v1",
+    "order-proposals-v1",
+    "ordered-prefix-v1",
+    "pointer-facts-v1",
+];
+
 pub const OBS_SCHEMA_ENTITY: &str = "barlo-obs-entity-v1";
 pub const ACTION_SCHEMA_FACTORED: &str = "barlo-actions-factored-v1";
 pub const ENV_SCHEMA_ENTITY: &str = "barlo-env-entity-v1";
@@ -51,7 +60,7 @@ pub struct FormatSpec {
     pub contract_arch_version: u64,
 }
 
-pub const SUPPORTED_FORMATS: [FormatSpec; 4] = [
+pub const SUPPORTED_FORMATS: [FormatSpec; 5] = [
     FormatSpec {
         format: FORMAT_V1,
         action: ActionSchema::V1,
@@ -106,6 +115,20 @@ pub const SUPPORTED_FORMATS: [FormatSpec; 4] = [
         contract_env: ENV_SCHEMA_ENTITY,
         contract_sim_commit: SUPPORTED_SIM_COMMIT,
         contract_arch_id: ARCH_ENTITY_ID,
+        contract_arch_version: 1,
+    },
+    FormatSpec {
+        format: FORMAT_V5,
+        action: ActionSchema::V2,
+        env: "successor-v1",
+        arch_version: "v1",
+        runtime: "candle-successor-v1",
+        value_head: true,
+        contract_obs: "barlo-obs-successor-v1",
+        contract_action: "barlo-actions-successor-v1",
+        contract_env: "barlo-env-successor-v1",
+        contract_sim_commit: "14558ea4d05e44e9d2446eaf372495b184651cd1",
+        contract_arch_id: "successor",
         contract_arch_version: 1,
     },
 ];
@@ -209,7 +232,10 @@ pub fn validate_contract_block(format: &str, contract: &Value) -> Result<Vec<Str
             json!({"id": spec.contract_arch_id, "version": spec.contract_arch_version}),
         ),
         ("runtime", json!(spec.runtime)),
-        ("state", json!({"kind": SUPPORTED_STATE})),
+        (
+            "state",
+            json!({"kind": if format==FORMAT_V5 {"public-run-v1"} else {SUPPORTED_STATE}}),
+        ),
     ];
     for (field, supported) in &expected {
         let value = obj
@@ -227,6 +253,14 @@ pub fn validate_contract_block(format: &str, contract: &Value) -> Result<Vec<Str
         .find(|k| !features.contains(&k.as_str()) && !expected.iter().any(|(f, _)| f == k))
     {
         return Err(unsupported(format!("unknown contract field {key:?}")));
+    }
+    if format == FORMAT_V5 {
+        if parse_features(obj, "required_features", true)? != SUCCESSOR_FEATURES
+            || !parse_features(obj, "optional_features", true)?.is_empty()
+        {
+            return Err(unsupported("successor feature list mismatch"));
+        }
+        return Ok(vec![]);
     }
     for feature in parse_features(obj, "required_features", true)? {
         if !SUPPORTED_REQUIRED_FEATURES.contains(&feature.as_str()) {
@@ -672,6 +706,81 @@ pub fn validate_mirrored_contract(
     Ok(())
 }
 
+fn validate_successor(
+    obj: &serde_json::Map<String, Value>,
+    config: &Value,
+    tensors: &BTreeMap<String, TensorSpec>,
+) -> Result<()> {
+    if obj.get("arch").and_then(Value::as_str) != Some("successor")
+        || obj.get("min_client_version").and_then(Value::as_str) != Some("1.4.1+successor.1")
+    {
+        return Err(invalid(
+            "expected successor architecture and local qualification build 1.4.1+successor.1",
+        ));
+    }
+    if let Some(key) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "format"
+                | "min_client_version"
+                | "contract"
+                | "arch"
+                | "config"
+                | "source"
+                | "safetensors"
+                | "tensors"
+                | "successor_contract"
+                | "model_id"
+                | "provenance"
+        )
+    }) {
+        return Err(unsupported(format!(
+            "unknown successor manifest field {key:?}"
+        )));
+    }
+    let mut receipt = obj
+        .get("successor_contract")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| invalid("missing successor receipt"))?;
+    for k in ["native", "action_table_sha", "actor_code_sha"] {
+        receipt.remove(k);
+    }
+    let expected: Value = serde_json::from_str(include_str!("inference/successor/schema.json"))?;
+    if Value::Object(receipt) != expected {
+        return Err(unsupported(
+            "successor action, observation or context schema mismatch",
+        ));
+    }
+    let st = obj
+        .get("safetensors")
+        .ok_or_else(|| invalid("missing safetensors metadata"))?;
+    if st["file"] != "model.safetensors"
+        || st["bytes"].as_u64().unwrap_or(0) == 0
+        || !st["sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(invalid("invalid successor safetensors metadata"));
+    }
+    let shapes = crate::inference::policy::successor_shapes(config)?;
+    if shapes.len() != tensors.len() {
+        return Err(invalid("successor tensor list mismatch"));
+    }
+    for (name, shape) in shapes {
+        let raw = &obj["tensors"][&name];
+        if !tensors.get(&name).is_some_and(|t| t.shape == shape)
+            || raw["dtype"] != "float32"
+            || raw.as_object().is_none_or(|o| o.len() != 2)
+        {
+            return Err(invalid(format!(
+                "successor tensor {name} must be float32 {shape:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ModelManifest {
     pub fn validate_safetensors(&self, bytes: &[u8]) -> Result<()> {
         let st = safetensors::SafeTensors::deserialize(bytes)
@@ -739,6 +848,9 @@ impl ModelManifest {
             .ok_or_else(|| invalid("missing required field `config`"))?;
         let tensors = parse_tensors(obj)?;
         let _ = parse_optional_min_client_version(obj)?;
+        if format == FORMAT_V5 && !obj.contains_key("contract") {
+            return Err(invalid("missing successor contract"));
+        }
 
         if let Some(contract) = obj.get("contract") {
             if has_new_marker {
@@ -757,30 +869,41 @@ impl ModelManifest {
             {
                 return Err(invalid("`arch` does not match `contract.arch`"));
             }
-            validate_config_basic(&config, &arch)?;
-            let is_entity = spec.contract_arch_id == ARCH_ENTITY_ID;
+            if format == FORMAT_V5 {
+                validate_successor(obj, &config, &tensors)?;
+            } else {
+                validate_config_basic(&config, &arch)?;
+            }
+            let distinct_schema = spec.contract_arch_id != "policy";
             return Ok(ModelManifest {
                 format,
                 arch,
                 runtime: spec.runtime.to_string(),
-                obs_schema: if is_entity {
+                obs_schema: if distinct_schema {
                     spec.contract_obs.to_string()
                 } else {
                     SUPPORTED_OBS_SCHEMA.to_string()
                 },
-                action_schema: if is_entity {
+                action_schema: if distinct_schema {
                     spec.contract_action.to_string()
                 } else {
                     spec.action.name().to_string()
                 },
-                env_schema: if is_entity {
+                env_schema: if distinct_schema {
                     spec.contract_env.to_string()
                 } else {
                     spec.env.to_string()
                 },
                 sim_commit: Some(spec.contract_sim_commit.to_string()),
-                state: SUPPORTED_STATE.to_string(),
-                required_features: Vec::new(),
+                state: contract["state"]["kind"]
+                    .as_str()
+                    .expect("validated state")
+                    .into(),
+                required_features: parse_features(
+                    contract.as_object().expect("validated contract"),
+                    "required_features",
+                    true,
+                )?,
                 optional_features,
                 config,
                 tensors,
