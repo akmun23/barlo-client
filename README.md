@@ -6,6 +6,8 @@ A desktop app for playing Balatro with local AI models. It reads your running
 game through a companion mod, runs the selected model on your CPU, and shows
 the recommended move. [Download here](https://github.com/nickzltk/barlo-client/releases/latest)
 
+It is intended to be a lightweight desktop app exclusively for downloading models, and running inference on them / letting them play using a light hook to a running Balatro game.
+
 ## Supported models
 The client can, from inside the app, download and run inference on the following models
 - [**Barlo**](https://github.com/nickzltk/barlo)
