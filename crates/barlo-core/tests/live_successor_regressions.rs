@@ -82,3 +82,38 @@ fn creators_keep_owned_cards_with_vanilla_false_flag() {
         );
     }
 }
+
+use successor_sim::game::{BlindSlot, OrbitalChoices, PerBlind};
+#[test]
+fn orbital_choices_use_ante_keys_not_visit_order() {
+    let mut game = Game::new_run("TEST", Back::Red, Stake::White);
+    let mut lower = OrbitalChoices {
+        ante: 0,
+        hands: PerBlind::all(Some(HandType::Pair)),
+    };
+    lower.hands[BlindSlot::Big] = Some(HandType::Flush);
+    let initial = game.tags.orbital_choices[0];
+    game.tags.orbital_choices.push(lower);
+    let reversed = game.to_dump();
+    assert_eq!(reversed["orbital_choices"][0]["ante"].as_i64(), Some(0));
+    assert_eq!(
+        reversed["orbital_choices"][0]["Big"].as_str(),
+        Some("Flush")
+    );
+    assert_eq!(
+        reversed["orbital_choices"][1]["ante"].as_i64(),
+        Some(initial.ante as i64)
+    );
+    game.tags.orbital_choices.swap(0, 1);
+    assert_eq!(reversed, game.to_dump());
+    assert_eq!(Game::from_dump(&reversed).unwrap().to_dump(), reversed);
+    game.tags.orbital_choices[0].hands[BlindSlot::Big] = Some(HandType::Straight);
+    assert_ne!(reversed, game.to_dump());
+    let mut duplicate = reversed.clone();
+    let entry = duplicate["orbital_choices"][0].clone();
+    duplicate["orbital_choices"]
+        .as_array_mut()
+        .unwrap()
+        .push(entry);
+    assert!(Game::from_dump(&duplicate).is_err());
+}
