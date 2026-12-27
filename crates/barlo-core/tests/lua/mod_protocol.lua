@@ -17,7 +17,7 @@ function B.is_pack_state() return false end
 package.preload['barlo_client_state'] = function() return B end
 package.preload['barlo_client_act'] = function() return dofile('mod/barlo-client/src/act.lua') end
 local protect_calls = 0
-package.preload['barlo_client_profile_guard'] = function() return {install_hooks = function() end, protect = function() protect_calls = protect_calls + 1; return false end, release = function() end, protected = false} end
+package.preload['barlo_client_profile_guard'] = function() return {install_hooks = function() end, ensure = function(count) if not count then protect_calls = protect_calls + 1 end; return true end, release = function() end, protected = false} end
 
 local files = {}
 local time = 10.0
@@ -135,6 +135,15 @@ time = time + 2.0
 for i = 1, 5 do M.update(0.016); time = time + 0.016 end
 sec, frac = math.modf(time)
 now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
+files['barlo_cmd.json'] = string.format('{"protocol":1,"id":110,"ts_ms":%d,"action":{"type":"start_new_run","back":"b_red","stake":8},"expected":{"mod_sig":"sig5","phase":"game_over"}}', now)
+for i = 1, 5 do M.update(0.016); time = time + 0.016 end
+assert(start_calls == 0 and delete_calls == 0, 'protected mode must require manual new run')
+local protected_rejection = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
+assert(protected_rejection.id == 110 and not protected_rejection.ok)
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"ai_runs_count":true,"poll_ms":200}'
+time = time + 2.0
+for i = 1, 3 do M.update(0.016); time = time + 0.016 end
+sec,frac=math.modf(time); now=os.time()*1000+math.floor(frac*1000+0.5)
 files['barlo_cmd.json'] = string.format('{"protocol":1,"id":11,"ts_ms":%d,"action":{"type":"start_new_run","back":"b_red","stake":8},"expected":{"mod_sig":"sig5","phase":"game_over"}}', now)
 for i = 1, 12 do M.update(0.016); time = time + 0.016 end
 assert(delete_calls == 1 and start_calls == 1, 'start_new_run should execute once')
@@ -145,6 +154,9 @@ assert(ack11.ok == true and ack11.id == 11 and ack11.settled == true, 'bad new-r
 -- Asking the AI writes a fresh marker; the mod consumes it and protects the
 -- run even without an action command. Stale markers are ignored.
 protect_calls = 0
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"ai_runs_count":false,"poll_ms":200}'
+time = time + 2.0
+for i=1,3 do M.update(0.016);time=time+0.016 end
 time = time + 0.2
 sec, frac = math.modf(time)
 now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
@@ -192,15 +204,22 @@ print('main protocol ok')
 
 -- A v5 action cannot run on loss of the witnessed history.
 B.evidence = function() return {known=false,version=1} end
-files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq)
 for i = 1, 5 do M.update(0.016); time = time + 0.016 end
 local rejected = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
 assert(rejected.id == 13 and rejected.protocol == 2 and not rejected.ok and cash_calls == 1)
-B.evidence = function() return {known=true,version=1} end
-files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
+B.evidence = function() return {known=true,version=2} end
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq)
 for i = 1, 12 do M.update(0.016); time = time + 0.016 end
 local accepted = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
-assert(accepted.id == 14 and accepted.protocol == 2 and accepted.ok and cash_calls == 2)
+assert(accepted.id == 14 and accepted.protocol == 2 and accepted.ok and accepted.settled and cash_calls == 2)
+local settled_state = require('barlo_client_json').decode(files['barlo_state.json'])
+assert(accepted.state_seq == settled_state.seq and accepted.state_sig == settled_state.mod_sig and accepted.state_ts == settled_state.ts)
+-- Even an unchanged signature cannot authorize an old successor sequence.
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":15,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq-1)
+for i=1,5 do M.update(0.016); time=time+0.016 end
+local oldseq = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
+assert(oldseq.id==15 and not oldseq.ok and cash_calls==2)
 
 local act = require("barlo_client_act")
 B.evidence = function() return {known = true} end
@@ -228,8 +247,8 @@ assert(not pcall(act.prepare, {type="reorder_jokers",order={2,1}}, true))
 
 -- The run journal is independent of the command protocol and of save data.
 local bridge = dofile('mod/barlo-client/src/state.lua')
-Game = {start_run = function(self) self.GAME = {}; return true, 123 end}
-G = setmetatable({P_CENTERS={}, P_TAGS={}, FUNCS = {}, GAME = {}, hand = area({}), jokers = area({})}, {__index = Game})
+Game = {start_run = function(self) self.GAME = {round=0,round_resets={ante=1},tags={}}; self.STATE=self.STATES.BLIND_SELECT; self.sort_id=10; return true, 123 end}
+G = setmetatable({P_CENTERS={}, P_TAGS={}, FUNCS = {}, GAME = {}, hand = area({}), jokers = area({}), SETTINGS={profile=1},STATES={BLIND_SELECT=1},STATE=1,sort_id=10}, {__index = Game})
 G.FUNCS.select_blind = function() G.hand = area({card('a',1),card('b',2),card('c',3)}) end
 G.FUNCS.play_cards_from_highlighted = function() return 'unchanged' end
 bridge.install_evidence()
@@ -268,3 +287,18 @@ G:start_run({})
 G.FUNCS.select_blind = nil
 bridge.install_evidence()
 assert(not bridge.evidence().known)
+
+-- Highlight selection is transient and absent from the physical state signature.
+B.evidence = function() return {known=true,version=2} end
+G.STATES.SELECTING_HAND=2
+G.STATE = G.STATES.SELECTING_HAND
+G.hand = area({card("A",1),card("B",2),card("C",3)})
+local prep = act.prepare({type="discard",cards={1,3}},true)
+assert(act.verify_prepared(prep))
+G.hand.highlighted={G.hand.cards[1],G.hand.cards[2]}
+assert(not act.verify_prepared(prep))
+G.hand.highlighted={G.hand.cards[1],G.hand.cards[3]}
+assert(act.verify_prepared(prep))
+G.hand.cards[3]=card("C",3)
+assert(not act.verify_prepared(prep))
+print("exact successor receipt/highlight guards ok")

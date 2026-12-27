@@ -16,6 +16,8 @@ permissions:
 
 jobs:
   build:
+    # Fork prereleases are built and uploaded manually; never reuse upstream signing.
+    if: github.repository == 'nickzltk/barlo-client'
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:

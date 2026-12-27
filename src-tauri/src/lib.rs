@@ -71,7 +71,7 @@ struct Settings {
     #[serde(default)]
     helper_auto_suppressed: bool,
     /// Check GitHub Releases for a newer Barlo Client on startup.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     auto_check_updates: bool,
     /// Version the user pressed "Later" on, so the banner stays hidden.
     #[serde(default)]
@@ -97,7 +97,7 @@ impl Default for Settings {
             dev_trace: false,
             hide_lovely_console: true,
             helper_auto_suppressed: false,
-            auto_check_updates: true,
+            auto_check_updates: false,
             dismissed_update_version: None,
             auto_start_new_runs: false,
             auto_goes_into_endless: false,
@@ -219,6 +219,7 @@ struct InFlight {
     protocol: u32,
     id: u64,
     expected_fingerprint: String,
+    expected_seq: u64,
     sent_ms: u64,
     label: String,
     context: String,
@@ -670,6 +671,12 @@ fn helper_setup_status(inner: &Inner) -> HelperSetupStatus {
     }
 }
 
+// This fork is intentionally distributed through manual prerelease assets.
+// Do not redirect the signed upstream updater or trust a new key.
+fn fork_manual_release() -> bool {
+    true
+}
+
 fn app_update_status(inner: &Inner) -> AppUpdateStatus {
     let runtime = inner
         .app_update
@@ -685,7 +692,7 @@ fn app_update_status(inner: &Inner) -> AppUpdateStatus {
         .unwrap_or_default();
     AppUpdateStatus {
         current_version: CLIENT_VERSION.to_string(),
-        auto_check: settings.auto_check_updates,
+        auto_check: !fork_manual_release() && settings.auto_check_updates,
         checking: runtime.checking,
         installing: runtime.installing,
         available: runtime.available,
@@ -712,6 +719,17 @@ async fn check_app_update_inner(
     inner: &Arc<Inner>,
     record_error: bool,
 ) -> AppUpdateStatus {
+    if fork_manual_release() {
+        if record_error {
+            if let Ok(mut rt) = inner.app_update.lock() {
+                rt.error = Some(
+                    "Fork prerelease updates are manual downloads from the fork's Releases page."
+                        .into(),
+                );
+            }
+        }
+        return app_update_status(inner);
+    }
     let proceed = match inner.app_update.lock() {
         Ok(mut rt) => {
             if rt.checking || rt.installing || rt.installed_version.is_some() {
@@ -1319,6 +1337,26 @@ fn write_json_atomic(path: &std::path::Path, value: &impl Serialize) -> Result<(
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+fn write_command_once(path: &std::path::Path, command: &ActionCommand) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.barlo-tmp", command.id));
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let result = (|| {
+        let bytes = serde_json::to_vec(command).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)
+            .map_err(|e| format!("One-shot command publication refused: {e}"))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 fn read_ack(paths: &GamePaths) -> Option<ActionAck> {
     let bytes = std::fs::read(ack_path(paths)).ok()?;
     serde_json::from_slice::<ActionAck>(&bytes).ok()
@@ -1377,6 +1415,11 @@ fn action_capability_error(latest: Option<&Latest>) -> Option<String> {
                 .into(),
         );
     };
+    if l.successor && l.mod_version.as_deref() != Some(MOD_VERSION) {
+        return Some(format!(
+            "The private successor tester requires Client Bridge Mod {MOD_VERSION}. Repair in Setup and fully restart Balatro."
+        ));
+    }
     if mod_supports_actions(l.mod_version.as_deref(), l.action_protocol) && l.mod_sig.is_some() {
         return None;
     }
@@ -1503,11 +1546,27 @@ fn send_action_command(
     label: String,
     context: String,
 ) -> Result<(), String> {
-    let _ = std::fs::remove_file(ack_path(paths));
+    if command_path(paths).exists() {
+        return Err("An outstanding command already exists; refusing to replace it.".into());
+    }
+    let prior_ack = read_ack(paths);
     set_mod_actions_allowed(&paths.save_dir, true).map_err(|e| e.to_string())?;
 
-    let id = ctl.next_id;
-    ctl.next_id += 1;
+    // A fresh app session must not reuse the previous app's command IDs.
+    // Epoch microseconds are below LuaJIT's exact integer ceiling (2^53-1).
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_micros() as u64;
+    let prior = prior_ack.map_or(0, |a| a.id);
+    let id = ctl
+        .next_id
+        .max(epoch)
+        .max(prior.checked_add(1).ok_or("invalid prior command ID")?);
+    if id == 0 || id >= 9_007_199_254_740_991 {
+        return Err("command ID exceeds bridge exact integer range".into());
+    }
+    ctl.next_id = id + 1;
     let now = now_ms();
     let command = ActionCommand {
         protocol: if latest.successor && latest.input.is_some() {
@@ -1526,11 +1585,12 @@ fn send_action_command(
         }),
         note: Some(label.clone()),
     };
-    write_json_atomic(&command_path(paths), &command)?;
+    write_command_once(&command_path(paths), &command)?;
     ctl.in_flight = Some(InFlight {
         protocol: command.protocol,
         id,
         expected_fingerprint: latest.fingerprint.clone(),
+        expected_seq: latest.seq,
         sent_ms: now,
         label: label.clone(),
         context,
@@ -1572,6 +1632,11 @@ fn execute_cycle(
     }
     if let Some(msg) = action_capability_error(Some(latest)) {
         return Err(msg);
+    }
+    if successor_selected(inner)
+        && matches!(latest.summary.phase.as_str(), "win_screen" | "game_over")
+    {
+        return Err("Run finished. Start a new run manually; this tester never starts a new run or Endless automatically.".into());
     }
     match latest.summary.phase.as_str() {
         "win_screen" => {
@@ -1645,7 +1710,11 @@ fn execute_cycle(
             .lock()
             .ok()
             .and_then(|l| l.clone())
-            .is_some_and(|l| l.fingerprint == latest.fingerprint);
+            .is_some_and(|l| {
+                l.fingerprint == latest.fingerprint
+                    && (!latest.successor
+                        || (!l.stale && l.seq == latest.seq && l.mod_sig == latest.mod_sig))
+            });
         if !still_current {
             ctl.status = "idle".into();
             ctl.message = None;
@@ -1675,6 +1744,50 @@ fn autoplay_tick(inner: &Arc<Inner>) {
 
     if let Some(mut flight) = ctl.in_flight.take() {
         let now = now_ms();
+        if flight.protocol == SUCCESSOR_ACTION_PROTOCOL {
+            let latest = inner.latest.lock().ok().and_then(|l| l.clone());
+            if let Some(ack) = read_ack(&paths) {
+                let observed = latest
+                    .as_ref()
+                    .and_then(|l| l.mod_sig.as_deref().map(|sig| (l.seq, l.ts, sig, l.stale)));
+                match barlo_core::autoplay::successor_settlement(
+                    &ack,
+                    flight.id,
+                    flight.expected_seq,
+                    observed,
+                ) {
+                    Ok(true) => {
+                        let _ = std::fs::remove_file(ack_path(&paths));
+                        record_move_complete(inner, &mut ctl, &flight.label, &flight.context);
+                        trace_write(
+                            inner,
+                            &serde_json::json!({"type":"action_result","ts":now,"id":flight.id,"ok":true,"settled":true,"state_seq":ack.state_seq,"state_sig":ack.state_sig,"label":flight.label,"latency_ms":now.saturating_sub(flight.sent_ms)}),
+                        );
+                        if latest.as_ref().is_some_and(|l| {
+                            matches!(l.summary.phase.as_str(), "win_screen" | "game_over")
+                        }) {
+                            ctl.auto_running = false;
+                            ctl.next_auto_at = None;
+                            ctl.status = "stopped".into();
+                            ctl.message = Some("Run finished — start a new run manually.".into());
+                        }
+                        return;
+                    }
+                    Err(msg) => {
+                        autoplay_fail(inner, &mut ctl, msg);
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+            }
+            if now.saturating_sub(flight.sent_ms) > 30_000 {
+                autoplay_fail(inner,&mut ctl,"No matching final settled successor acknowledgement; stopped without retrying.".into());
+                return;
+            }
+            ctl.message = Some("Waiting for exact settled acknowledgement…".into());
+            ctl.in_flight = Some(flight);
+            return;
+        }
         if !flight.ack_received
             && let Some(ack) = read_ack(&paths)
             && ack.id == flight.id
@@ -1731,20 +1844,6 @@ fn autoplay_tick(inner: &Arc<Inner>) {
             flight.post_state_seen = true;
         }
         let elapsed = now.saturating_sub(flight.sent_ms);
-        if flight.protocol == ACTION_PROTOCOL_VERSION
-            && !flight.ack_received
-            && elapsed > 8000
-            && flight.post_state_seen
-        {
-            inner.log.log(
-                "warn",
-                &format!(
-                    "autoplay command id={} missing ack but game state changed; continuing",
-                    flight.id
-                ),
-            );
-            flight.ack_received = true;
-        }
         if flight.ack_received && flight.post_state_seen {
             record_move_complete(inner, &mut ctl, &flight.label, &flight.context);
             trace_write(
@@ -3673,6 +3772,9 @@ async fn install_app_update(
     state: State<'_, AppState>,
 ) -> Result<AppUpdateStatus, String> {
     let inner = state.inner.clone();
+    if fork_manual_release() {
+        return Err("This fork prerelease uses manual release downloads; upstream application updates are disabled.".into());
+    }
     if inner
         .downloads
         .lock()
@@ -3815,6 +3917,9 @@ fn set_auto_check_updates(
     enabled: bool,
 ) -> Result<AppUpdateStatus, String> {
     let inner = &state.inner;
+    if enabled && fork_manual_release() {
+        return Err("Automatic application updates are disabled for this fork prerelease.".into());
+    }
     {
         let mut settings = inner
             .settings
@@ -3992,7 +4097,7 @@ mod tests {
     #[test]
     fn settings_update_fields_have_safe_defaults() {
         let old: Settings = serde_json::from_str("{}").unwrap();
-        assert!(old.auto_check_updates);
+        assert!(!old.auto_check_updates);
         assert!(old.dismissed_update_version.is_none());
         assert!(!old.auto_start_new_runs);
         assert!(!old.auto_goes_into_endless);

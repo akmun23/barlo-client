@@ -1,5 +1,7 @@
 # Barlo Client
 
+> **akmun23 fork prerelease 1.5.0-rc.1** — experimental local successor v5 support, not an official upstream release. Download the matching manual build and exact model folder from the fork’s [Releases](https://github.com/akmun23/barlo-client/releases). No signed application update or registry entry is published by this prerelease. The original signed model registry is unchanged; successor weights are imported locally and full compatibility checks still apply. The private 0.5.4 bridge requires a fresh witnessed run. Do not run this fork and the upstream client simultaneously against the same game.
+
 A desktop app for playing Balatro with local AI models. It reads your running
 game through a companion mod, runs the selected model on your CPU, and shows
 the recommended move. [Download here](https://github.com/nickzltk/barlo-client/releases/latest)

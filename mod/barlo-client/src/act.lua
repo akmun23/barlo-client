@@ -363,7 +363,22 @@ function A.prepare(a, successor)
     end
     prep.needs_settle = true
   end
+  if successor and prep.needs_settle then
+    prep.selected_refs = {}
+    for i, pos in ipairs(prep.cards or {}) do prep.selected_refs[i] = area_card(G.hand, pos, "prepared hand position") end
+  end
   return prep
+end
+
+-- The state signature does not encode transient UI highlights. Validate the
+-- literal objects and selected sequence immediately before the action button.
+function A.verify_prepared(prep)
+  if not prep.selected_refs then return not prep.needs_settle end
+  if not G.hand or type(G.hand.highlighted) ~= "table" or #G.hand.highlighted ~= #prep.selected_refs then return false end
+  for i, ref in ipairs(prep.selected_refs) do
+    if G.hand.cards[prep.cards[i]] ~= ref or G.hand.highlighted[i] ~= ref or not ref.highlighted then return false end
+  end
+  return true
 end
 
 local function is_rearrange(k)
