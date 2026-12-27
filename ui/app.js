@@ -740,6 +740,25 @@ const actions = {
       showToast("Model list refreshed.", "good");
     });
   },
+  async downloadForkModel() {
+    const model = S.dashboard && S.dashboard.fork_model;
+    if (!model || S.busy["dl:" + model.id]) return;
+    const modelId = model.id;
+    S.busy["dl:" + modelId] = true;
+    S.downloads[modelId] = { downloaded: 0, total: model.bytes };
+    renderIfChanged();
+    try {
+      const res = await invoke("download_fork_model_cmd");
+      showToast(res.activated ? "Fork model downloaded, verified and selected." : "Fork model downloaded and verified. Select it in Models.", "good");
+    } catch (e) {
+      showToast("Fork model download failed: " + String(e && e.message ? e.message : e), "bad");
+    } finally {
+      delete S.downloads[modelId];
+      S.busy["dl:" + modelId] = false;
+      S.dashboard = await invoke("get_dashboard");
+      renderIfChanged(true);
+    }
+  },
   async downloadModel(el) {
     const modelId = el.dataset.model;
     S.busy["dl:" + modelId] = true;
@@ -2411,6 +2430,13 @@ function modelsView() {
     </div>
   </div>`;
   html += `<div class="small muted" style="margin:-8px 0 14px">Models folder: <span class="mono">${esc((S.info && S.info.models_dir) || "")}</span></div>`;
+  if (dash.fork_model && !dash.fork_model.installed) {
+    const m = dash.fork_model;
+    const busy = !!S.busy["dl:" + m.id];
+    const dl = S.downloads[m.id];
+    const pct = dl && dl.total > 0 ? Math.min(100, Math.round(100 * dl.downloaded / dl.total)) : 0;
+    html += `<div class="card"><h2>${esc(m.display_name)}</h2><p class="small muted">Fork-provided model from an immutable Hugging Face revision, verified against this client's compiled hashes. Separate from the official signed registry.</p><div class="row">${busy ? `<button class="danger" data-action="cancelDownload" data-model="${esc(m.id)}">Cancel download</button><span class="small">${pct}%</span>` : `<button class="primary" data-action="downloadForkModel">Download fork model (${esc(fmtBytes(m.bytes))})</button>`}<button class="ghost" data-action="openCard" data-url="${esc(m.source_url)}">Pinned source</button></div>${busy ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ""}</div>`;
+  }
   if (dash.registry_offline) {
     html += `<div class="banner info">You're offline, showing the last saved model list.</div>`;
   }

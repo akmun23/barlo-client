@@ -1078,6 +1078,16 @@ struct HelperSetupStatus {
 }
 
 #[derive(Serialize)]
+struct ForkModelView {
+    id: String,
+    display_name: String,
+    revision: String,
+    source_url: String,
+    bytes: u64,
+    installed: bool,
+}
+
+#[derive(Serialize)]
 struct Dashboard {
     successor: bool,
     paths: Option<GamePaths>,
@@ -1088,6 +1098,7 @@ struct Dashboard {
     watch_status: String,
     watch_error: Option<String>,
     models: Vec<ModelCard>,
+    fork_model: Option<ForkModelView>,
     selected_model: Option<String>,
     selected_revision: Option<String>,
     pending_updates: Vec<ModelUpdate>,
@@ -2390,6 +2401,16 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             .unwrap_or_else(|_| "waiting".into()),
         watch_error: inner.watch_error.lock().ok().and_then(|e| e.clone()),
         models: cards,
+        fork_model: barlo_core::models::pinned_fork_model().map(|pin| ForkModelView {
+            id: barlo_core::models::FORK_MODEL_ID.into(),
+            display_name: pin.display_name().into(),
+            revision: pin.revision(),
+            source_url: pin.source_url(),
+            bytes: pin.weights_bytes,
+            installed: inner
+                .store
+                .is_ready(barlo_core::models::FORK_MODEL_ID, &pin.revision()),
+        }),
         successor: selection
             .as_ref()
             .is_some_and(|(id, rev, _, _)| inner.store.is_successor_revision(id, rev)),
@@ -2754,6 +2775,109 @@ fn launch_game_lovely(state: State<'_, AppState>) -> Result<(), String> {
         &format!("launched Balatro via Lovely: {}", script.display()),
     );
     Ok(())
+}
+
+/// Deliberately separate command: no model ID, URL, repo, or digest supplied
+/// by the web UI. The native compiled pin is the only download authority.
+#[tauri::command]
+async fn download_fork_model_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadResult, String> {
+    let inner = state.inner.clone();
+    let id = barlo_core::models::FORK_MODEL_ID.to_string();
+    let pin = barlo_core::models::pinned_fork_model()
+        .ok_or("Fork model is not enabled in this client build")?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = inner
+            .downloads
+            .lock()
+            .map_err(|_| "downloads lock".to_string())?;
+        if active.contains_key(&id) {
+            return Err("A fork model download is already in progress".into());
+        }
+        active.insert(id.clone(), cancel.clone());
+    }
+    let thread_inner = inner.clone();
+    let progress_id = id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = 0;
+        barlo_core::models::download_fork_model(
+            &thread_inner.store,
+            |downloaded, total| {
+                if downloaded >= total || downloaded.saturating_sub(last_emit) >= 512 * 1024 {
+                    last_emit = downloaded;
+                    let _ = app.emit(
+                        "download-progress",
+                        DownloadProgress {
+                            model_id: progress_id.clone(),
+                            downloaded,
+                            total,
+                            phase: "weights".into(),
+                        },
+                    );
+                }
+            },
+            &|| cancel.load(Ordering::Relaxed),
+        )
+    })
+    .await;
+    inner
+        .downloads
+        .lock()
+        .map_err(|_| "downloads lock".to_string())?
+        .remove(&id);
+    let installed = result
+        .map_err(|e| format!("download task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    // Match normal install selection behavior: never replace another selected
+    // model. If play is active, leave selection unchanged entirely.
+    let activation = {
+        let ctl = inner
+            .autoplay
+            .lock()
+            .map_err(|_| "autoplay lock".to_string())?;
+        let mut settings = inner
+            .settings
+            .lock()
+            .map_err(|_| "settings lock".to_string())?;
+        if ctl.auto_running || ctl.in_flight.is_some() {
+            None
+        } else {
+            let mut selected_model = settings.selected_model.clone();
+            let mut selected_revision = settings.selected_revision.clone();
+            let a = activate_installed_revision(
+                &mut selected_model,
+                &mut selected_revision,
+                &installed,
+            );
+            settings.selected_model = selected_model;
+            settings.selected_revision = selected_revision;
+            Some(a)
+        }
+    };
+    if activation.as_ref().is_some_and(|a| a.changed) {
+        inner.save_settings()?;
+    }
+    inner.log.log(
+        "info",
+        &format!(
+            "fork model verified: {} @ {} source={} manifest={} weights={}",
+            installed.model_id,
+            installed.revision,
+            pin.source_url(),
+            pin.manifest_sha256,
+            pin.weights_sha256
+        ),
+    );
+    Ok(DownloadResult {
+        installed,
+        activated: activation.as_ref().is_some_and(|a| a.changed),
+        previous_revision: activation.and_then(|a| a.previous_revision),
+        pruned_revisions: vec![],
+        prune_failures: vec![],
+    })
 }
 
 #[tauri::command]
@@ -4020,6 +4144,7 @@ pub fn run() {
             get_mod_health,
             launch_game_lovely,
             download_model_cmd,
+            download_fork_model_cmd,
             cancel_model_download,
             delete_model,
             select_model,
