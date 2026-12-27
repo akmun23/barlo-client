@@ -66,6 +66,73 @@ fn first_regular_buffoon(game: &Game) -> Option<u64> {
     })?["sort_id"]
         .as_u64()
 }
+// Only the named vanilla display callbacks that the bridge explicitly
+// observes may consume allocator IDs without moving an owned card. The
+// original fixed card-ID origin remains unchanged across every event.
+fn ui_allocator_event(game: &mut Game, code: &str, offset: u64) -> Result<(), String> {
+    let parts: Vec<_> = code.split(' ').collect();
+    if parts.len() != 5 || parts[0] != "ui_alloc" {
+        return Err("malformed UI allocator event".into());
+    }
+    let number = |s: &str| {
+        s.parse::<u64>()
+            .ok()
+            .filter(|n| n.to_string() == s)
+            .ok_or("invalid UI allocator counter")
+    };
+    let before = number(parts[2])?;
+    let after = number(parts[3])?;
+    let count = number(parts[4])?;
+    let owned = game.areas.deck.len()
+        + game.areas.hand.cards.len()
+        + game.areas.play.len()
+        + game.areas.discard.len();
+    let bound = match parts[1] {
+        "view_deck" if count == owned as u64 => 512,
+        "used_vouchers"
+            if game.to_dump()["used_vouchers"]
+                .as_array()
+                .is_some_and(|v| v.len() as u64 == count) =>
+        {
+            32
+        }
+        "hand_tip" => 5,
+        "usage" => 10,
+        "collection_jokers"
+        | "collection_tarots"
+        | "collection_boosters"
+        | "collection_planets"
+        | "collection_spectrals"
+        | "collection_vouchers"
+        | "collection_seals"
+        | "collection_enhance"
+        | "collection_editions"
+        | "collection_decks"
+        | "collection_joker_page"
+        | "collection_tarot_page"
+        | "collection_spectral_page"
+        | "collection_booster_page"
+        | "collection_voucher_page" => 512,
+        _ => return Err("unsupported UI allocator source or count".into()),
+    };
+    if count == 0 || count > bound || before.checked_add(count) != Some(after) {
+        return Err("UI allocator count mismatch".into());
+    }
+    let before = before
+        .checked_sub(offset)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("UI allocator before origin")?;
+    let after = after
+        .checked_sub(offset)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("UI allocator after origin")?;
+    if game.areas.last_id != before || after <= before {
+        return Err("UI allocator before-counter mismatch".into());
+    }
+    game.areas.last_id = after;
+    Ok(())
+}
+
 /// Exact replay, returns native-coordinate Game and legal reorder gates. Input
 /// dump is never rewritten or exposed as actor observations.
 pub fn replay(dump: &Value) -> Result<(Game, bool, bool), String> {
@@ -146,6 +213,10 @@ pub fn replay(dump: &Value) -> Result<(Game, bool, bool), String> {
             .as_str()
             .filter(|s: &&str| s.len() <= 64)
             .ok_or("invalid transition action")?;
+        if code.starts_with("ui_alloc ") {
+            ui_allocator_event(&mut game, code, offset)?;
+            continue;
+        }
         match code {
             "reorder_hand" if !hand && game.areas.hand.cards.len() >= 2 => hand = true,
             "reorder_jokers" if !joker && game.areas.jokers.len() >= 2 => joker = true,
@@ -339,5 +410,61 @@ mod tests {
                 "wrong physical witness after {code:?}"
             );
         }
+    }
+
+    #[test]
+    fn permanent_display_events_are_ordered_gaps_not_id_rebases() {
+        let (initial, mut game) = root();
+        let offset = 186_u64;
+        let copies = u32::try_from(game.areas.deck.len()).unwrap();
+        let start = game.areas.last_id;
+        let mut events = Vec::new();
+        for (source, count) in [
+            ("view_deck", copies),
+            ("view_deck", copies),
+            ("hand_tip", 3),
+            ("usage", 2),
+            ("collection_jokers", 20),
+        ] {
+            let before = u64::from(game.areas.last_id) + offset;
+            game.areas.last_id += count;
+            let after = u64::from(game.areas.last_id) + offset;
+            events.push(json!({"n":events.len()+1,"code":format!("ui_alloc {source} {before} {after} {count}")}));
+        }
+        assert_eq!(game.areas.last_id, start + 2 * copies + 25);
+        game.step_observed("select".parse().unwrap()).unwrap();
+        events.push(json!({"n":events.len()+1,"code":"select"}));
+        let mut dump = game.to_dump();
+        evidence(&mut dump, &initial, events, offset);
+        assert_eq!(replay(&dump).unwrap().0.to_dump(), game.to_dump());
+        let first = u64::from(start) + offset;
+        let bad = [
+            format!(
+                "ui_alloc view_deck {first} {} {}",
+                first + u64::from(copies) - 1,
+                copies - 1
+            ),
+            format!(
+                "ui_alloc unknown {first} {} {}",
+                first + u64::from(copies),
+                copies
+            ),
+            format!(
+                "ui_alloc view_deck {} {} {}",
+                first + 1,
+                first + 1 + u64::from(copies),
+                copies
+            ),
+            format!("ui_alloc hand_tip {first} {} 6", first + 6),
+            format!("ui_alloc usage {first} {} 11", first + 11),
+        ];
+        for code in bad {
+            let mut d = dump.clone();
+            d["az"]["public_run"]["events"][0]["code"] = json!(code);
+            assert!(replay(&d).is_err());
+        }
+        let mut d = dump.clone();
+        d["hand"][0]["sort_id"] = json!(999);
+        assert!(replay(&d).is_err());
     }
 }

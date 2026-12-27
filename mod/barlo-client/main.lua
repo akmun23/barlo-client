@@ -21,7 +21,7 @@ B.accept_boundary = P.accept_boundary
 local json = require("barlo_client_json")
 pcall(P.install_hooks)
 
-local MOD_VERSION = "0.5.4"
+local MOD_VERSION = "0.5.5"
 local ACTION_PROTOCOL = 1
 local SUCCESSOR_PROTOCOL = 2
 local COMMAND_MAX_AGE_MS = 5000
