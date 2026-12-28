@@ -27,7 +27,7 @@ pub const MIN_ACTION_MOD_VERSION: &str = "0.5.2";
 
 /// Whether a companion-mod version/capability pair supports action commands.
 pub fn mod_supports_actions(version: Option<&str>, protocol: Option<u32>) -> bool {
-    if protocol != Some(ACTION_PROTOCOL_VERSION) {
+    if !matches!(protocol, Some(ACTION_PROTOCOL_VERSION | SUCCESSOR_ACTION_PROTOCOL)) {
         return false;
     }
     let Some(version) = version else {
@@ -46,7 +46,7 @@ pub fn mod_supports_actions(version: Option<&str>, protocol: Option<u32>) -> boo
     let Some(min) = parse(MIN_ACTION_MOD_VERSION) else {
         return false;
     };
-    v >= min
+    if protocol == Some(SUCCESSOR_ACTION_PROTOCOL) { v >= (0, 5, 5) } else { v >= min }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,57 +180,6 @@ pub struct ActionAck {
     pub state_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_ts: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_sig: Option<String>,
-}
-
-/// Protocol 2 is complete only with the final settled receipt for this exact
-/// command and the independently parsed current snapshot it names. A game
-/// heartbeat may refresh the timestamp but may not change sequence/signature.
-pub fn successor_settlement(
-    ack: &ActionAck,
-    id: u64,
-    before_seq: u64,
-    latest: Option<(u64, u64, &str, bool)>,
-) -> std::result::Result<bool, String> {
-    if ack.id != id {
-        return Ok(false);
-    }
-    if ack.protocol != SUCCESSOR_ACTION_PROTOCOL {
-        return Err("wrong successor ack protocol".into());
-    }
-    if !ack.ok {
-        return Err(ack
-            .error
-            .clone()
-            .unwrap_or_else(|| "bridge rejected action".into()));
-    }
-    if !ack.settled {
-        return Ok(false);
-    }
-    let seq = ack
-        .state_seq
-        .filter(|s| *s > before_seq)
-        .ok_or("missing or nonadvancing settled sequence")?;
-    let ts = ack
-        .state_ts
-        .filter(|t| *t > 0)
-        .ok_or("missing settled timestamp")?;
-    let sig = ack
-        .state_sig
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or("missing settled signature")?;
-    let Some((actual_seq, actual_ts, actual_sig, stale)) = latest else {
-        return Ok(false);
-    };
-    if actual_seq < seq {
-        return Ok(false);
-    }
-    if actual_seq != seq || actual_ts < ts || actual_sig != sig || stale {
-        return Err("settled receipt does not match the current exact snapshot".into());
-    }
-    Ok(true)
 }
 
 /// Which recommendation produced a planned move.
@@ -1102,6 +1051,9 @@ mod tests {
         assert!(!mod_supports_actions(Some("0.5.2"), None));
         assert!(!mod_supports_actions(None, Some(1)));
         assert!(!mod_supports_actions(Some("0.5.2"), Some(2)));
+        assert!(!mod_supports_actions(Some("0.5.4"), Some(2)));
+        assert!(mod_supports_actions(Some("0.5.5"), Some(2)));
+        assert!(mod_supports_actions(Some("0.5.5"), Some(1)));
     }
 
     #[test]
@@ -1134,50 +1086,9 @@ mod tests {
             settled: true,
             state_seq: Some(5),
             state_ts: Some(456),
-            state_sig: Some("post-signature".into()),
         };
         let back: ActionAck = serde_json::from_str(&serde_json::to_string(&ack).unwrap()).unwrap();
         assert_eq!(ack, back);
-    }
-
-    #[test]
-    fn exact_successor_final_ack_contract() {
-        let mut a = ActionAck {
-            protocol: SUCCESSOR_ACTION_PROTOCOL,
-            id: 42,
-            ok: true,
-            error: None,
-            settled: false,
-            state_seq: Some(8),
-            state_ts: Some(20),
-            state_sig: Some("x".into()),
-        };
-        let latest = Some((8, 20, "x", false));
-        assert_eq!(successor_settlement(&a, 42, 7, latest), Ok(false));
-        a.settled = true;
-        assert_eq!(successor_settlement(&a, 42, 7, latest), Ok(true));
-        assert_eq!(successor_settlement(&a, 43, 7, latest), Ok(false));
-        assert_eq!(
-            successor_settlement(&a, 42, 7, Some((7, 20, "x", false))),
-            Ok(false)
-        );
-        for snapshot in [
-            (9, 20, "x", false),
-            (8, 20, "y", false),
-            (8, 19, "x", false),
-            (8, 20, "x", true),
-        ] {
-            assert!(successor_settlement(&a, 42, 7, Some(snapshot)).is_err());
-        }
-        assert!(successor_settlement(&a, 42, 8, latest).is_err());
-        a.state_sig = None;
-        assert!(successor_settlement(&a, 42, 7, latest).is_err());
-        a.state_sig = Some("x".into());
-        a.ok = false;
-        assert!(successor_settlement(&a, 42, 7, latest).is_err());
-        a.ok = true;
-        a.protocol = 1;
-        assert!(successor_settlement(&a, 42, 7, latest).is_err());
     }
 
     #[test]

@@ -33,7 +33,8 @@ The unreleased local `successor` format v5 uses `vendor/successor-sim`.
 Its only client extensions are starting with the observed profile locks and
 attaching an already settled game without taking automatic steps. The simulator
 uses the same license as `vendor/antezero-sim/LICENSE`. The bridge adds
-`az.public_run` version 2 to private tester snapshots. It witnesses the fresh run origin, initial profile locks and card-ID allocation origin, ordered profile changes, first cosmetic Buffoon art, numbered actions and permutations, and bounded observed checkpoint candidates. Version 1 remains parseable in the core for legacy developer fixtures; the private action bridge requires current version 2.
+`az.public_run` version 1 to snapshots. It witnesses run creation and records
+numbered actions and permutations, independent of how often the app polls.
 The client replays these through observed transitions, compares the resulting
 physical state against the imported snapshot, and reads public beliefs from
 the replay. No private card face is used to infer a missing action.
@@ -74,7 +75,8 @@ Play mode is opt-in and requires a compatible mod version. Actions are
 validated against the current simulator state and checked by the mod before
 execution. Legacy models suppress reorder loops and no-op orders. In v5 the
 simulator permits one hand order and one Joker order per decision, including
-identity permutations. Public-run v2 enables command and acknowledgement protocol 2 for these decisions. The bridge records explicit `ui_alloc` events from named vanilla display-only constructors (deck view, used vouchers, hand examples and collection pages): before/after allocator counters and observed count, with unchanged owned physical identities and areas. The native replay preserves the original origin, validates each ordered event and checks the full final canonical state. Unknown allocation sources are not normalized. The private 0.5.5 bridge requires the exact current sequence and signature; an intermediate execution acknowledgement is not settlement. The app advances only on a final settled acknowledgement matching the exact command and the independently parsed current sequence and signature. It stops at win/loss; it does not automatically start a new run or Endless. Older models and control screens keep
+identity permutations. Public-run v1 enables command and acknowledgement
+protocol 2 for these decisions. Older models and control screens keep
 protocol 1. The bridge records each gate even when no card moves.
 
 By default, asking the AI protects the current run's profile progress,

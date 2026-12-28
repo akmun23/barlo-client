@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(feature = "local-judged")]
+mod local_judged;
+
 const APP_IDENTIFIER: &str = "com.nickzltk.barlo-client";
 
 fn default_auto_delay_ms() -> u64 {
@@ -71,7 +74,7 @@ struct Settings {
     #[serde(default)]
     helper_auto_suppressed: bool,
     /// Check GitHub Releases for a newer Barlo Client on startup.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     auto_check_updates: bool,
     /// Version the user pressed "Later" on, so the banner stays hidden.
     #[serde(default)]
@@ -97,7 +100,7 @@ impl Default for Settings {
             dev_trace: false,
             hide_lovely_console: true,
             helper_auto_suppressed: false,
-            auto_check_updates: false,
+            auto_check_updates: true,
             dismissed_update_version: None,
             auto_start_new_runs: false,
             auto_goes_into_endless: false,
@@ -196,6 +199,8 @@ struct Inner {
     registry_error: Mutex<Option<String>>,
     pending_updates: Mutex<Vec<ModelUpdate>>,
     engine: Mutex<Option<CachedEngine>>,
+    #[cfg(feature = "local-judged")]
+    judged: local_judged::JudgedMode,
     downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     autoplay: Mutex<AutoplayController>,
     recommend_memory: Mutex<ReorderMemory>,
@@ -219,7 +224,6 @@ struct InFlight {
     protocol: u32,
     id: u64,
     expected_fingerprint: String,
-    expected_seq: u64,
     sent_ms: u64,
     label: String,
     context: String,
@@ -363,6 +367,8 @@ impl Inner {
             registry_error: Mutex::new(None),
             pending_updates: Mutex::new(Vec::new()),
             engine: Mutex::new(None),
+            #[cfg(feature = "local-judged")]
+            judged: local_judged::JudgedMode::new(),
             downloads: Mutex::new(HashMap::new()),
             autoplay: Mutex::new(autoplay),
             recommend_memory: Mutex::new(ReorderMemory::default()),
@@ -671,12 +677,6 @@ fn helper_setup_status(inner: &Inner) -> HelperSetupStatus {
     }
 }
 
-// This fork is intentionally distributed through manual prerelease assets.
-// Do not redirect the signed upstream updater or trust a new key.
-fn fork_manual_release() -> bool {
-    true
-}
-
 fn app_update_status(inner: &Inner) -> AppUpdateStatus {
     let runtime = inner
         .app_update
@@ -692,7 +692,7 @@ fn app_update_status(inner: &Inner) -> AppUpdateStatus {
         .unwrap_or_default();
     AppUpdateStatus {
         current_version: CLIENT_VERSION.to_string(),
-        auto_check: !fork_manual_release() && settings.auto_check_updates,
+        auto_check: settings.auto_check_updates,
         checking: runtime.checking,
         installing: runtime.installing,
         available: runtime.available,
@@ -719,15 +719,6 @@ async fn check_app_update_inner(
     inner: &Arc<Inner>,
     record_error: bool,
 ) -> AppUpdateStatus {
-    if fork_manual_release() {
-        if record_error && let Ok(mut rt) = inner.app_update.lock() {
-            rt.error = Some(
-                "Fork prerelease updates are manual downloads from the fork's Releases page."
-                    .into(),
-            );
-        }
-        return app_update_status(inner);
-    }
     let proceed = match inner.app_update.lock() {
         Ok(mut rt) => {
             if rt.checking || rt.installing || rt.installed_version.is_some() {
@@ -1076,16 +1067,6 @@ struct HelperSetupStatus {
 }
 
 #[derive(Serialize)]
-struct ForkModelView {
-    id: String,
-    display_name: String,
-    revision: String,
-    source_url: String,
-    bytes: u64,
-    installed: bool,
-}
-
-#[derive(Serialize)]
 struct Dashboard {
     successor: bool,
     paths: Option<GamePaths>,
@@ -1096,7 +1077,6 @@ struct Dashboard {
     watch_status: String,
     watch_error: Option<String>,
     models: Vec<ModelCard>,
-    fork_model: Option<ForkModelView>,
     selected_model: Option<String>,
     selected_revision: Option<String>,
     pending_updates: Vec<ModelUpdate>,
@@ -1346,26 +1326,6 @@ fn write_json_atomic(path: &std::path::Path, value: &impl Serialize) -> Result<(
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-fn write_command_once(path: &std::path::Path, command: &ActionCommand) -> Result<(), String> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("{}.barlo-tmp", command.id));
-    let mut f = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    let result = (|| {
-        let bytes = serde_json::to_vec(command).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        drop(f);
-        std::fs::hard_link(&tmp, path)
-            .map_err(|e| format!("One-shot command publication refused: {e}"))
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
-}
-
 fn read_ack(paths: &GamePaths) -> Option<ActionAck> {
     let bytes = std::fs::read(ack_path(paths)).ok()?;
     serde_json::from_slice::<ActionAck>(&bytes).ok()
@@ -1424,10 +1384,8 @@ fn action_capability_error(latest: Option<&Latest>) -> Option<String> {
                 .into(),
         );
     };
-    if l.successor && l.mod_version.as_deref() != Some(MOD_VERSION) {
-        return Some(format!(
-            "The private successor tester requires Client Bridge Mod {MOD_VERSION}. Repair in Setup and fully restart Balatro."
-        ));
+    if l.successor && l.input.is_some() && l.action_protocol != Some(SUCCESSOR_ACTION_PROTOCOL) {
+        return Some("Successor play needs the current Client Bridge action protocol 2. Repair in Setup, then restart Balatro.".into());
     }
     if mod_supports_actions(l.mod_version.as_deref(), l.action_protocol) && l.mod_sig.is_some() {
         return None;
@@ -1545,6 +1503,13 @@ fn autoplay_fail(inner: &Inner, ctl: &mut AutoplayController, msg: String) {
     inner.log.log("warn", &format!("autoplay paused: {msg}"));
 }
 
+fn replan_after_stale(ctl: &mut AutoplayController) {
+    ctl.status = "idle".into();
+    ctl.message = Some("Game changed — replanning…".into());
+    ctl.last_error = None;
+    ctl.next_auto_at = if ctl.auto && ctl.auto_running { Some(now_ms() + 200) } else { None };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_action_command(
     inner: &Inner,
@@ -1555,27 +1520,16 @@ fn send_action_command(
     label: String,
     context: String,
 ) -> Result<(), String> {
-    if command_path(paths).exists() {
-        return Err("An outstanding command already exists; refusing to replace it.".into());
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() && !local_judged::current(inner, latest) {
+        replan_after_stale(ctl);
+        return Ok(());
     }
-    let prior_ack = read_ack(paths);
+    let _ = std::fs::remove_file(ack_path(paths));
     set_mod_actions_allowed(&paths.save_dir, true).map_err(|e| e.to_string())?;
 
-    // A fresh app session must not reuse the previous app's command IDs.
-    // Epoch microseconds are below LuaJIT's exact integer ceiling (2^53-1).
-    let epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_micros() as u64;
-    let prior = prior_ack.map_or(0, |a| a.id);
-    let id = ctl
-        .next_id
-        .max(epoch)
-        .max(prior.checked_add(1).ok_or("invalid prior command ID")?);
-    if id == 0 || id >= 9_007_199_254_740_991 {
-        return Err("command ID exceeds bridge exact integer range".into());
-    }
-    ctl.next_id = id + 1;
+    let id = ctl.next_id;
+    ctl.next_id += 1;
     let now = now_ms();
     let command = ActionCommand {
         protocol: if latest.successor && latest.input.is_some() {
@@ -1594,12 +1548,11 @@ fn send_action_command(
         }),
         note: Some(label.clone()),
     };
-    write_command_once(&command_path(paths), &command)?;
+    write_json_atomic(&command_path(paths), &command)?;
     ctl.in_flight = Some(InFlight {
         protocol: command.protocol,
         id,
         expected_fingerprint: latest.fingerprint.clone(),
-        expected_seq: latest.seq,
         sent_ms: now,
         label: label.clone(),
         context,
@@ -1641,11 +1594,6 @@ fn execute_cycle(
     }
     if let Some(msg) = action_capability_error(Some(latest)) {
         return Err(msg);
-    }
-    if successor_selected(inner)
-        && matches!(latest.summary.phase.as_str(), "win_screen" | "game_over")
-    {
-        return Err("Run finished. Start a new run manually; this tester never starts a new run or Endless automatically.".into());
     }
     match latest.summary.phase.as_str() {
         "win_screen" => {
@@ -1713,20 +1661,23 @@ fn execute_cycle(
     } else {
         ctl.status = "thinking".into();
         ctl.message = Some("Thinking…".into());
-        let rec = recommend_for_latest(inner, latest).map_err(|(_, msg)| msg)?;
+        let rec = match recommend_for_latest(inner, latest) {
+            Ok(rec) => rec,
+            Err((kind, _)) if kind == "stale" => {
+                replan_after_stale(ctl);
+                return Ok(());
+            }
+            Err((_, msg)) => return Err(msg),
+        };
         let still_current = inner
             .latest
             .lock()
             .ok()
             .and_then(|l| l.clone())
-            .is_some_and(|l| {
-                l.fingerprint == latest.fingerprint
-                    && (!latest.successor
-                        || (!l.stale && l.seq == latest.seq && l.mod_sig == latest.mod_sig))
-            });
+            .is_some_and(|l| !l.stale && l.seq == latest.seq && l.fingerprint == latest.fingerprint
+                && l.mod_sig == latest.mod_sig && l.action_protocol == latest.action_protocol);
         if !still_current {
-            ctl.status = "idle".into();
-            ctl.message = None;
+            replan_after_stale(ctl);
             return Ok(());
         }
         ctl.reorder_memory.observe(&latest.summary);
@@ -1753,50 +1704,6 @@ fn autoplay_tick(inner: &Arc<Inner>) {
 
     if let Some(mut flight) = ctl.in_flight.take() {
         let now = now_ms();
-        if flight.protocol == SUCCESSOR_ACTION_PROTOCOL {
-            let latest = inner.latest.lock().ok().and_then(|l| l.clone());
-            if let Some(ack) = read_ack(&paths) {
-                let observed = latest
-                    .as_ref()
-                    .and_then(|l| l.mod_sig.as_deref().map(|sig| (l.seq, l.ts, sig, l.stale)));
-                match barlo_core::autoplay::successor_settlement(
-                    &ack,
-                    flight.id,
-                    flight.expected_seq,
-                    observed,
-                ) {
-                    Ok(true) => {
-                        let _ = std::fs::remove_file(ack_path(&paths));
-                        record_move_complete(inner, &mut ctl, &flight.label, &flight.context);
-                        trace_write(
-                            inner,
-                            &serde_json::json!({"type":"action_result","ts":now,"id":flight.id,"ok":true,"settled":true,"state_seq":ack.state_seq,"state_sig":ack.state_sig,"label":flight.label,"latency_ms":now.saturating_sub(flight.sent_ms)}),
-                        );
-                        if latest.as_ref().is_some_and(|l| {
-                            matches!(l.summary.phase.as_str(), "win_screen" | "game_over")
-                        }) {
-                            ctl.auto_running = false;
-                            ctl.next_auto_at = None;
-                            ctl.status = "stopped".into();
-                            ctl.message = Some("Run finished — start a new run manually.".into());
-                        }
-                        return;
-                    }
-                    Err(msg) => {
-                        autoplay_fail(inner, &mut ctl, msg);
-                        return;
-                    }
-                    Ok(false) => {}
-                }
-            }
-            if now.saturating_sub(flight.sent_ms) > 30_000 {
-                autoplay_fail(inner,&mut ctl,"No matching final settled successor acknowledgement; stopped without retrying.".into());
-                return;
-            }
-            ctl.message = Some("Waiting for exact settled acknowledgement…".into());
-            ctl.in_flight = Some(flight);
-            return;
-        }
         if !flight.ack_received
             && let Some(ack) = read_ack(&paths)
             && ack.id == flight.id
@@ -1853,6 +1760,20 @@ fn autoplay_tick(inner: &Arc<Inner>) {
             flight.post_state_seen = true;
         }
         let elapsed = now.saturating_sub(flight.sent_ms);
+        if flight.protocol == ACTION_PROTOCOL_VERSION
+            && !flight.ack_received
+            && elapsed > 8000
+            && flight.post_state_seen
+        {
+            inner.log.log(
+                "warn",
+                &format!(
+                    "autoplay command id={} missing ack but game state changed; continuing",
+                    flight.id
+                ),
+            );
+            flight.ack_received = true;
+        }
         if flight.ack_received && flight.post_state_seen {
             record_move_complete(inner, &mut ctl, &flight.label, &flight.context);
             trace_write(
@@ -1969,6 +1890,10 @@ fn autoplay_loop(inner: Arc<Inner>) {
 }
 
 fn successor_selected(inner: &Inner) -> bool {
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() {
+        return true;
+    }
     let registry = inner.registry.lock().ok().and_then(|r| r.clone());
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     effective_selection(&inner.store, &settings, registry.as_ref())
@@ -2282,6 +2207,12 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
     let installed = inner.store.list_installed().unwrap_or_default();
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let selection = effective_selection(&inner.store, &settings, registry.as_ref());
+    #[cfg(feature = "local-judged")]
+    let selection = if inner.judged.selected() {
+        Some(local_judged::selection())
+    } else {
+        selection
+    };
     let revision_views =
         |model_id: &str, registry_revision: Option<&str>| -> Vec<InstalledRevisionView> {
             let mut revs: Vec<&InstalledModel> = installed
@@ -2386,6 +2317,10 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             installed_revisions: revisions,
         });
     }
+    #[cfg(feature = "local-judged")]
+    if let Some(card) = inner.judged.card() {
+        cards.push(card);
+    }
     Dashboard {
         paths,
         mod_health: health,
@@ -2399,19 +2334,7 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             .unwrap_or_else(|_| "waiting".into()),
         watch_error: inner.watch_error.lock().ok().and_then(|e| e.clone()),
         models: cards,
-        fork_model: barlo_core::models::pinned_fork_model().map(|pin| ForkModelView {
-            id: barlo_core::models::FORK_MODEL_ID.into(),
-            display_name: pin.display_name().into(),
-            revision: pin.revision(),
-            source_url: pin.source_url(),
-            bytes: pin.weights_bytes,
-            installed: inner
-                .store
-                .is_ready(barlo_core::models::FORK_MODEL_ID, &pin.revision()),
-        }),
-        successor: selection
-            .as_ref()
-            .is_some_and(|(id, rev, _, _)| inner.store.is_successor_revision(id, rev)),
+        successor: successor_selected(inner),
         selected_model: selection.as_ref().map(|s| s.0.clone()),
         selected_revision: selection.as_ref().map(|s| s.1.clone()),
         pending_updates: inner
@@ -2775,109 +2698,6 @@ fn launch_game_lovely(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// Deliberately separate command: no model ID, URL, repo, or digest supplied
-/// by the web UI. The native compiled pin is the only download authority.
-#[tauri::command]
-async fn download_fork_model_cmd(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<DownloadResult, String> {
-    let inner = state.inner.clone();
-    let id = barlo_core::models::FORK_MODEL_ID.to_string();
-    let pin = barlo_core::models::pinned_fork_model()
-        .ok_or("Fork model is not enabled in this client build")?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut active = inner
-            .downloads
-            .lock()
-            .map_err(|_| "downloads lock".to_string())?;
-        if active.contains_key(&id) {
-            return Err("A fork model download is already in progress".into());
-        }
-        active.insert(id.clone(), cancel.clone());
-    }
-    let thread_inner = inner.clone();
-    let progress_id = id.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut last_emit = 0;
-        barlo_core::models::download_fork_model(
-            &thread_inner.store,
-            |downloaded, total| {
-                if downloaded >= total || downloaded.saturating_sub(last_emit) >= 512 * 1024 {
-                    last_emit = downloaded;
-                    let _ = app.emit(
-                        "download-progress",
-                        DownloadProgress {
-                            model_id: progress_id.clone(),
-                            downloaded,
-                            total,
-                            phase: "weights".into(),
-                        },
-                    );
-                }
-            },
-            &|| cancel.load(Ordering::Relaxed),
-        )
-    })
-    .await;
-    inner
-        .downloads
-        .lock()
-        .map_err(|_| "downloads lock".to_string())?
-        .remove(&id);
-    let installed = result
-        .map_err(|e| format!("download task failed: {e}"))?
-        .map_err(|e| e.to_string())?;
-    // Match normal install selection behavior: never replace another selected
-    // model. If play is active, leave selection unchanged entirely.
-    let activation = {
-        let ctl = inner
-            .autoplay
-            .lock()
-            .map_err(|_| "autoplay lock".to_string())?;
-        let mut settings = inner
-            .settings
-            .lock()
-            .map_err(|_| "settings lock".to_string())?;
-        if ctl.auto_running || ctl.in_flight.is_some() {
-            None
-        } else {
-            let mut selected_model = settings.selected_model.clone();
-            let mut selected_revision = settings.selected_revision.clone();
-            let a = activate_installed_revision(
-                &mut selected_model,
-                &mut selected_revision,
-                &installed,
-            );
-            settings.selected_model = selected_model;
-            settings.selected_revision = selected_revision;
-            Some(a)
-        }
-    };
-    if activation.as_ref().is_some_and(|a| a.changed) {
-        inner.save_settings()?;
-    }
-    inner.log.log(
-        "info",
-        &format!(
-            "fork model verified: {} @ {} source={} manifest={} weights={}",
-            installed.model_id,
-            installed.revision,
-            pin.source_url(),
-            pin.manifest_sha256,
-            pin.weights_sha256
-        ),
-    );
-    Ok(DownloadResult {
-        installed,
-        activated: activation.as_ref().is_some_and(|a| a.changed),
-        previous_revision: activation.and_then(|a| a.previous_revision),
-        pruned_revisions: vec![],
-        prune_failures: vec![],
-    })
-}
-
 #[tauri::command]
 async fn download_model_cmd(
     app: AppHandle,
@@ -3134,6 +2954,18 @@ fn select_model(
     revision: String,
 ) -> Result<(), String> {
     let inner = &state.inner;
+    #[cfg(feature = "local-judged")]
+    let _mode_guard = {
+        let ctl = inner.autoplay.lock().map_err(|_| "autoplay lock".to_string())?;
+        if ctl.auto_running || ctl.in_flight.is_some() {
+            return Err("Stop automatic play before switching model.".into());
+        }
+        if model_id == local_judged::MODEL_ID {
+            inner.judged.select(&revision)?;
+            return Ok(());
+        }
+        ctl
+    };
     if inner.store.ready_model_dir(&model_id, &revision).is_none() {
         return Err("That model revision is not installed.".into());
     }
@@ -3161,6 +2993,8 @@ fn select_model(
         settings.selected_revision = Some(revision);
     }
     inner.save_settings()?;
+    #[cfg(feature = "local-judged")]
+    inner.judged.deselect();
     Ok(())
 }
 
@@ -3168,6 +3002,10 @@ fn recommend_for_latest(
     inner: &Inner,
     latest: &Latest,
 ) -> std::result::Result<Recommendation, (String, String)> {
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() {
+        return local_judged::recommend(inner, latest);
+    }
     let registry = inner.registry.lock().ok().and_then(|r| r.clone());
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let Some((model_id, revision, display, model_dir)) =
@@ -3285,6 +3123,10 @@ fn recommend_for_latest(
     };
     match recommendation {
         Ok(mut rec) => {
+            #[cfg(feature = "local-judged")]
+            if inner.judged.selected() {
+                return Err(("stale".into(), "Selected model changed during inference.".into()));
+            }
             rec.state.highlighted = rec
                 .action
                 .picks
@@ -3894,9 +3736,6 @@ async fn install_app_update(
     state: State<'_, AppState>,
 ) -> Result<AppUpdateStatus, String> {
     let inner = state.inner.clone();
-    if fork_manual_release() {
-        return Err("This fork prerelease uses manual release downloads; upstream application updates are disabled.".into());
-    }
     if inner
         .downloads
         .lock()
@@ -4039,9 +3878,6 @@ fn set_auto_check_updates(
     enabled: bool,
 ) -> Result<AppUpdateStatus, String> {
     let inner = &state.inner;
-    if enabled && fork_manual_release() {
-        return Err("Automatic application updates are disabled for this fork prerelease.".into());
-    }
     {
         let mut settings = inner
             .settings
@@ -4142,7 +3978,6 @@ pub fn run() {
             get_mod_health,
             launch_game_lovely,
             download_model_cmd,
-            download_fork_model_cmd,
             cancel_model_download,
             delete_model,
             select_model,
@@ -4179,6 +4014,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_replan_keeps_autoplay_running_without_action() {
+        let mut ctl = AutoplayController {
+            auto: true, auto_running: true, status: "thinking".into(), ..Default::default()
+        };
+        replan_after_stale(&mut ctl);
+        assert!(ctl.auto_running);
+        assert!(ctl.next_auto_at.is_some());
+        assert!(ctl.in_flight.is_none());
+        assert_eq!(ctl.action_count, 0);
+        ctl.auto = false;
+        replan_after_stale(&mut ctl);
+        assert!(ctl.next_auto_at.is_none());
+    }
 
     #[test]
     fn settings_helper_suppression_defaults_and_round_trips() {
@@ -4220,7 +4070,7 @@ mod tests {
     #[test]
     fn settings_update_fields_have_safe_defaults() {
         let old: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!old.auto_check_updates);
+        assert!(old.auto_check_updates);
         assert!(old.dismissed_update_version.is_none());
         assert!(!old.auto_start_new_runs);
         assert!(!old.auto_goes_into_endless);

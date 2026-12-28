@@ -740,25 +740,6 @@ const actions = {
       showToast("Model list refreshed.", "good");
     });
   },
-  async downloadForkModel() {
-    const model = S.dashboard && S.dashboard.fork_model;
-    if (!model || S.busy["dl:" + model.id]) return;
-    const modelId = model.id;
-    S.busy["dl:" + modelId] = true;
-    S.downloads[modelId] = { downloaded: 0, total: model.bytes };
-    renderIfChanged();
-    try {
-      const res = await invoke("download_fork_model_cmd");
-      showToast(res.activated ? "Fork model downloaded, verified and selected." : "Fork model downloaded and verified. Select it in Models.", "good");
-    } catch (e) {
-      showToast("Fork model download failed: " + String(e && e.message ? e.message : e), "bad");
-    } finally {
-      delete S.downloads[modelId];
-      S.busy["dl:" + modelId] = false;
-      S.dashboard = await invoke("get_dashboard");
-      renderIfChanged(true);
-    }
-  },
   async downloadModel(el) {
     const modelId = el.dataset.model;
     S.busy["dl:" + modelId] = true;
@@ -1661,7 +1642,7 @@ function recCardHtml(rec, action, confidence, role, kicker, refresh) {
     </div>
     <div class="rec-main-label">${esc(action.label)}</div>
     ${actionOrderHtml(action)}
-    ${confidenceHtml(confidence)}
+    ${rec.model_id === "local-judged-policy" ? `<div class="small muted">Combined judge · no calibrated action confidence</div>` : confidenceHtml(confidence)}
   </div>`;
 }
 
@@ -2385,6 +2366,8 @@ function modelCardHtml(m) {
     downloadBtn = `<button class="primary" data-action="downloadModel" data-model="${esc(m.id)}">${hasInstalled ? "Update" : "Download"} (${esc(downloadSize)})</button>`;
   } else if (!m.downloadable && m.unavailable_reason && /Barlo Client|unsupported/i.test(m.unavailable_reason)) {
     downloadBtn = `<button class="secondary" disabled title="${esc(m.unavailable_reason)}">Update Barlo Client required</button>`;
+  } else if (m.id === "local-judged-policy") {
+    downloadBtn = `<button class="primary" data-action="selectModelOption" data-model="${esc(m.id)}" data-revision="${esc(m.revision)}" ${m.selected ? "disabled" : ""}>${m.selected ? "Selected (judged)" : "Select judged policy"}</button>`;
   } else if (hasInstalled) {
     downloadBtn = `<button class="secondary" disabled>Downloaded</button>`;
   } else {
@@ -2408,7 +2391,7 @@ function modelCardHtml(m) {
           ${downloadBtn}
           ${m.hf_card_url ? `<button class="ghost" data-action="openCard" data-url="${esc(m.hf_card_url)}">Model card</button>` : ""}
           <button class="secondary" data-action="toggleModelInfo" data-model="${esc(m.id)}">Info</button>
-          ${hasInstalled ? `<button class="danger" data-action="deleteModel" data-model="${esc(m.id)}" data-name="${esc(modelDisplayName(m))}" data-revisions="${esc(revisions.map((r) => r.revision).join(","))}">Delete</button>` : ""}
+          ${hasInstalled && m.id !== "local-judged-policy" ? `<button class="danger" data-action="deleteModel" data-model="${esc(m.id)}" data-name="${esc(modelDisplayName(m))}" data-revisions="${esc(revisions.map((r) => r.revision).join(","))}">Delete</button>` : ""}
         </div>
         ${busy ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ""}
         ${!m.downloadable && m.unavailable_reason ? `<div class="small muted" style="margin-top:10px">${esc(m.unavailable_reason)}${hasInstalled ? " Your installed revision stays active and usable." : ""}</div>` : ""}
@@ -2430,13 +2413,6 @@ function modelsView() {
     </div>
   </div>`;
   html += `<div class="small muted" style="margin:-8px 0 14px">Models folder: <span class="mono">${esc((S.info && S.info.models_dir) || "")}</span></div>`;
-  if (dash.fork_model && !dash.fork_model.installed) {
-    const m = dash.fork_model;
-    const busy = !!S.busy["dl:" + m.id];
-    const dl = S.downloads[m.id];
-    const pct = dl && dl.total > 0 ? Math.min(100, Math.round(100 * dl.downloaded / dl.total)) : 0;
-    html += `<div class="card"><h2>${esc(m.display_name)}</h2><p class="small muted">Fork-provided model from an immutable Hugging Face revision, verified against this client's compiled hashes. Separate from the official signed registry.</p><div class="row">${busy ? `<button class="danger" data-action="cancelDownload" data-model="${esc(m.id)}">Cancel download</button><span class="small">${pct}%</span>` : `<button class="primary" data-action="downloadForkModel">Download fork model (${esc(fmtBytes(m.bytes))})</button>`}<button class="ghost" data-action="openCard" data-url="${esc(m.source_url)}">Pinned source</button></div>${busy ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ""}</div>`;
-  }
   if (dash.registry_offline) {
     html += `<div class="banner info">You're offline, showing the last saved model list.</div>`;
   }

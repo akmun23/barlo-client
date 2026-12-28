@@ -28,22 +28,12 @@ pub fn exact_first_buffoon_art(
     }
     let mut x = observed.clone();
     let phase = observed["state"].as_str()?;
-    let (id, index) = if let Some(i) = a
-        .iter()
-        .position(|v| v["ability"]["booster_pos"].as_i64() == Some(1))
-    {
+    let (id, index) = if let Some(i) = a.iter().position(|v| v["ability"]["booster_pos"].as_i64() == Some(1)) {
         // Only initial SHOP may bind an ID; a retained shop card in a pack
         // requires the previous original-slot witness.
         if phase != "SHOP"
             && !(known_id.is_some()
-                && matches!(
-                    phase,
-                    "TAROT_PACK"
-                        | "PLANET_PACK"
-                        | "SPECTRAL_PACK"
-                        | "STANDARD_PACK"
-                        | "BUFFOON_PACK"
-                ))
+                && matches!(phase, "TAROT_PACK" | "PLANET_PACK" | "SPECTRAL_PACK" | "STANDARD_PACK" | "BUFFOON_PACK"))
         {
             return None;
         }
@@ -64,12 +54,9 @@ pub fn exact_first_buffoon_art(
         if phase != "BLIND_SELECT"
             || observed["shop_open"].as_bool() != Some(false)
             || replayed["shop_open"].as_bool() != Some(false)
-            || ["shop_jokers", "shop_vouchers", "shop_booster"]
-                .iter()
-                .any(|k| {
-                    !observed[*k].as_array().is_some_and(|v| v.is_empty())
-                        || !replayed[*k].as_array().is_some_and(|v| v.is_empty())
-                })
+            || ["shop_jokers", "shop_vouchers", "shop_booster"].iter().any(|k|
+                !observed[*k].as_array().is_some_and(|v| v.is_empty())
+                || !replayed[*k].as_array().is_some_and(|v| v.is_empty()))
         {
             return None;
         }
@@ -97,10 +84,7 @@ mod tests {
     #[test]
     fn only_first() {
         let (a, b) = cases();
-        assert_eq!(
-            exact_first_buffoon_art(&a, &b, None),
-            Some((b.clone(), 56, Some(0)))
-        );
+        assert_eq!(exact_first_buffoon_art(&a, &b, None), Some((b.clone(), 56, Some(0))));
         assert!(exact_first_buffoon_art(&a, &b, Some(56)).is_some());
         assert!(exact_first_buffoon_art(&a, &b, Some(57)).is_none());
     }
@@ -130,10 +114,7 @@ mod tests {
             d["shop_booster"].as_array_mut().unwrap().pop();
         }
         assert!(exact_first_buffoon_art(&a, &b, None).is_none());
-        assert_eq!(
-            exact_first_buffoon_art(&a, &b, Some(56)),
-            Some((b.clone(), 56, Some(0)))
-        );
+        assert_eq!(exact_first_buffoon_art(&a, &b, Some(56)), Some((b.clone(), 56, Some(0))));
         for d in [&mut a, &mut b] {
             d["shop_booster"] = json!([]);
         }
@@ -143,10 +124,7 @@ mod tests {
             d["shop_open"] = json!(false);
         }
         assert!(exact_first_buffoon_art(&a, &b, None).is_none());
-        assert_eq!(
-            exact_first_buffoon_art(&a, &b, Some(56)),
-            Some((b.clone(), 56, None))
-        );
+        assert_eq!(exact_first_buffoon_art(&a, &b, Some(56)), Some((b.clone(), 56, None)));
         a["shop_open"] = json!(true);
         assert!(exact_first_buffoon_art(&a, &b, Some(56)).is_none());
     }

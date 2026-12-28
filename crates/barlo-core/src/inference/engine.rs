@@ -130,7 +130,7 @@ impl CandleEngine {
         })
     }
 
-    pub(crate) fn decode_successor(
+    pub fn decode_successor(
         x: &Inputs,
         index: usize,
         picks: &[i32],

@@ -33,6 +33,7 @@ blake2 = "0.10"
 ed25519-dalek = "2"
 
 [features]
+local-judged = []
 default = []
 # Compile the slow weight-dependent policy parity test even when weights are absent.
 parity-tests = []

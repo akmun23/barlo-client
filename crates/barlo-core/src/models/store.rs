@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::download::{download_verified, verify_sha256_file};
-use super::fork_model::{FORK_MODEL_ID, PinnedForkModel, pinned_fork_model};
 use super::registry::{HF_BASE_URL, MAX_MODEL_JSON_BYTES, ModelEntry, Registry};
 use crate::compat::{ModelManifest, supported_format};
 use crate::{Error, Result};
@@ -165,12 +164,6 @@ impl ModelStore {
             return Err(Error::Model(format!(
                 "ready marker identity mismatch for {model_id} @ {revision}"
             )));
-        }
-        if model_id == FORK_MODEL_ID {
-            let pin = pinned_fork_model().ok_or_else(|| {
-                Error::Model("Fork model is not enabled in this client build".into())
-            })?;
-            validate_fork_marker(&pin, &marker)?;
         }
         if !marker.format.is_empty() && supported_format(&marker.format).is_err() {
             return Err(Error::Model(format!(
@@ -394,9 +387,6 @@ impl ModelStore {
         source_dir: &Path,
         display_name: &str,
     ) -> Result<InstalledModel> {
-        if model_id == FORK_MODEL_ID {
-            return Err(Error::Model("Reserved fork model identity".into()));
-        }
         let src_weights = source_dir.join(WEIGHTS_FILE);
         let src_config = source_dir.join(CONFIG_FILE);
         if !src_weights.is_file() || !src_config.is_file() {
@@ -481,167 +471,6 @@ impl ModelStore {
     fn write_ready(&self, marker: &ReadyMarker) -> Result<()> {
         let dir = self.revision_dir(&marker.model_id, &marker.revision);
         write_marker(&dir, marker)
-    }
-}
-
-fn validate_fork_marker(pin: &PinnedForkModel<'_>, marker: &ReadyMarker) -> Result<()> {
-    pin.validate()?;
-    if marker.model_id != FORK_MODEL_ID
-        || marker.revision != pin.revision()
-        || marker.format != crate::compat::FORMAT_V5
-        || marker.sha256 != pin.weights_sha256
-        || marker.bytes != pin.weights_bytes
-        || marker.model_json_sha256 != pin.manifest_sha256
-        || marker.model_json_bytes != pin.manifest_bytes
-    {
-        return Err(Error::Model(
-            "Installed fork model does not match the compiled immutable pin".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn verify_pinned_fork(pin: &PinnedForkModel<'_>, dir: &Path) -> Result<InstalledModel> {
-    if !dir.symlink_metadata()?.file_type().is_dir() {
-        return Err(Error::Model(
-            "Fork install directory must be a real directory".into(),
-        ));
-    }
-    for name in [READY_MARKER, CONFIG_FILE, WEIGHTS_FILE] {
-        if !dir.join(name).symlink_metadata()?.file_type().is_file() {
-            return Err(Error::Model("Fork artifact must be a regular file".into()));
-        }
-    }
-    let marker: ReadyMarker = serde_json::from_slice(&std::fs::read(dir.join(READY_MARKER))?)?;
-    validate_fork_marker(pin, &marker)?;
-    verify_sha256_file(
-        &dir.join(CONFIG_FILE),
-        pin.manifest_bytes,
-        pin.manifest_sha256,
-    )?;
-    verify_sha256_file(
-        &dir.join(WEIGHTS_FILE),
-        pin.weights_bytes,
-        pin.weights_sha256,
-    )?;
-    let config = std::fs::read(dir.join(CONFIG_FILE))?;
-    let manifest = pin.validate_manifest(&config)?;
-    manifest.validate_safetensors(&std::fs::read(dir.join(WEIGHTS_FILE))?)?;
-    Ok(InstalledModel {
-        model_id: marker.model_id,
-        revision: marker.revision,
-        path: dir.to_path_buf(),
-        bytes: marker.bytes,
-        sha256: marker.sha256,
-        display_name: marker.display_name,
-        installed_at: marker.installed_at,
-    })
-}
-
-/// Only the compile-time immutable fork descriptor can be downloaded here.
-/// The signed registry's distinct download_model path remains unchanged.
-pub fn download_fork_model(
-    store: &ModelStore,
-    progress: impl FnMut(u64, u64),
-    cancel: &dyn Fn() -> bool,
-) -> Result<InstalledModel> {
-    let pin = pinned_fork_model()
-        .ok_or_else(|| Error::Model("Fork model is not enabled in this client build".into()))?;
-    let (manifest_url, weights_url) = pin.urls()?;
-    download_pinned_fork(&pin, store, &manifest_url, &weights_url, progress, cancel)
-}
-
-struct OwnedStage(PathBuf);
-impl Drop for OwnedStage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn download_pinned_fork(
-    pin: &PinnedForkModel<'_>,
-    store: &ModelStore,
-    manifest_url: &str,
-    weights_url: &str,
-    mut progress: impl FnMut(u64, u64),
-    cancel: &dyn Fn() -> bool,
-) -> Result<InstalledModel> {
-    pin.validate()?;
-    let dir = store.revision_dir(FORK_MODEL_ID, &pin.revision());
-    if dir.symlink_metadata().is_ok() {
-        return verify_pinned_fork(pin, &dir);
-    }
-    std::fs::create_dir_all(store.root())?;
-    std::fs::create_dir_all(
-        dir.parent()
-            .ok_or_else(|| Error::Model("Missing model parent".into()))?,
-    )?;
-    // Unique private sibling, on the same filesystem as the managed store.
-    // No ready marker is visible to the managed model list until rename.
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| Error::Model(e.to_string()))?
-        .as_nanos();
-    let stage_path = store
-        .root()
-        .join(format!(".fork-download-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&stage_path)?;
-    let stage = OwnedStage(stage_path);
-    if cancel() {
-        return Err(Error::Network("download cancelled".into()));
-    }
-    let config_path = stage.0.join(CONFIG_FILE);
-    let weights_path = stage.0.join(WEIGHTS_FILE);
-    download_verified(
-        manifest_url,
-        &config_path,
-        pin.manifest_bytes,
-        pin.manifest_sha256,
-        |_, _| {},
-        cancel,
-    )?;
-    pin.validate_manifest(&std::fs::read(&config_path)?)?;
-    if cancel() {
-        return Err(Error::Network("download cancelled".into()));
-    }
-    download_verified(
-        weights_url,
-        &weights_path,
-        pin.weights_bytes,
-        pin.weights_sha256,
-        &mut progress,
-        cancel,
-    )?;
-    if cancel() {
-        return Err(Error::Network("download cancelled".into()));
-    }
-    let marker = ReadyMarker {
-        model_id: FORK_MODEL_ID.into(),
-        revision: pin.revision(),
-        bytes: pin.weights_bytes,
-        sha256: pin.weights_sha256.into(),
-        display_name: pin.display_name().into(),
-        installed_at: now_secs(),
-        format: crate::compat::FORMAT_V5.into(),
-        model_json_sha256: pin.manifest_sha256.into(),
-        model_json_bytes: pin.manifest_bytes,
-    };
-    write_marker(&stage.0, &marker)?;
-    let mut verified = verify_pinned_fork(pin, &stage.0)?;
-    if cancel() {
-        return Err(Error::Network("download cancelled".into()));
-    }
-    // A racing successful install wins; never delete or replace its directory.
-    if dir.symlink_metadata().is_ok() {
-        return verify_pinned_fork(pin, &dir);
-    }
-    match std::fs::rename(&stage.0, &dir) {
-        Ok(()) => {
-            verified.path = dir;
-            Ok(verified)
-        }
-        Err(_) if dir.symlink_metadata().is_ok() => verify_pinned_fork(pin, &dir),
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -735,11 +564,6 @@ fn download_model_with_base(
     mut progress: impl FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<InstalledModel> {
-    if model_id == FORK_MODEL_ID {
-        return Err(Error::Model(
-            "Reserved fork model identity; use the pinned fork download".into(),
-        ));
-    }
     let entry: &ModelEntry = registry
         .models
         .get(model_id)
@@ -945,204 +769,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
-
-    const FIXTURE_REPO: &str = "test-owner/model";
-    const FIXTURE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    fn fork_fixture() -> (Vec<u8>, Vec<u8>) {
-        use safetensors::{Dtype, tensor::TensorView};
-        use serde_json::json;
-        let data: Value =
-            serde_json::from_str(include_str!("../../tests/data/successor/network.json")).unwrap();
-        let raw: Vec<_> = data["shapes"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, shape)| {
-                let shape: Vec<usize> = serde_json::from_value(shape.clone()).unwrap();
-                let n = shape.iter().product::<usize>();
-                (name.clone(), shape, vec![0u8; n * 4])
-            })
-            .collect();
-        let bytes = safetensors::serialize(
-            raw.iter().map(|(name, shape, raw)| {
-                (
-                    name,
-                    TensorView::new(Dtype::F32, shape.clone(), raw).unwrap(),
-                )
-            }),
-            None,
-        )
-        .unwrap();
-        let tensors: serde_json::Map<_, _> = data["shapes"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, shape)| (name.clone(), json!({"shape":shape,"dtype":"float32"})))
-            .collect();
-        let receipt: Value =
-            serde_json::from_str(include_str!("../inference/successor/schema.json")).unwrap();
-        let manifest = json!({"format":"barlo-safetensors-v5","min_client_version":"1.4.1+successor.1","contract":{"obs_schema":"barlo-obs-successor-v1","action_schema":"barlo-actions-successor-v1","env_schema":"barlo-env-successor-v1","sim_commit":"14558ea4d05e44e9d2446eaf372495b184651cd1","arch":{"id":"successor","version":1},"runtime":"candle-successor-v1","state":{"kind":"public-run-v1"},"required_features":["computed-v1","public-context-673-v1","order-proposals-v1","ordered-prefix-v1","pointer-facts-v1"],"optional_features":[]},"config":data["config"],"arch":"successor","successor_contract":receipt,"tensors":tensors,"model_id":"barlo-own-u8500-test","safetensors":{"file":"model.safetensors","bytes":bytes.len(),"sha256":sha256_bytes(&bytes)}});
-        (serde_json::to_vec(&manifest).unwrap(), bytes)
-    }
-    fn fork_pin<'a>(
-        manifest: &[u8],
-        weights: &[u8],
-        manifest_sha: &'a str,
-        weights_sha: &'a str,
-    ) -> PinnedForkModel<'a> {
-        PinnedForkModel {
-            repo: FIXTURE_REPO,
-            commit: FIXTURE_COMMIT,
-            manifest_sha256: manifest_sha,
-            manifest_bytes: manifest.len() as u64,
-            weights_sha256: weights_sha,
-            weights_bytes: weights.len() as u64,
-        }
-    }
-    fn fork_routes(config: &[u8], weights: &[u8]) -> HashMap<String, Vec<u8>> {
-        HashMap::from([
-            (
-                format!("/{FIXTURE_REPO}/resolve/{FIXTURE_COMMIT}/model.json"),
-                config.to_vec(),
-            ),
-            (
-                format!("/{FIXTURE_REPO}/resolve/{FIXTURE_COMMIT}/model.safetensors"),
-                weights.to_vec(),
-            ),
-        ])
-    }
-    #[test]
-    fn fork_pin_refuses_mutable_or_untrusted_locator() {
-        let (config, weights) = fork_fixture();
-        let cs = sha256_bytes(&config);
-        let ws = sha256_bytes(&weights);
-        let mut pin = fork_pin(&config, &weights, &cs, &ws);
-        assert!(pin.validate().is_ok());
-        let (c, w) = pin.urls().unwrap();
-        assert_eq!(
-            c,
-            format!("https://huggingface.co/{FIXTURE_REPO}/resolve/{FIXTURE_COMMIT}/model.json")
-        );
-        assert!(w.ends_with("/model.safetensors"));
-        pin.commit = "main";
-        assert!(pin.validate().is_err());
-        pin.commit = FIXTURE_COMMIT;
-        for repo in [
-            "https://evil/model",
-            "a/../b",
-            "a/b?x=1",
-            "a/b/c",
-            "a/%2e%2e",
-        ] {
-            pin.repo = repo;
-            assert!(pin.validate().is_err());
-        }
-        if pinned_fork_model().is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let store = ModelStore::new(root.path().join("app"));
-            assert!(download_fork_model(&store, |_, _| {}, &|| false).is_err());
-            assert!(!store.root().exists());
-        }
-    }
-    #[test]
-    fn fork_pin_download_atomic_and_exact_reverification() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path().join("app"));
-        let (config, weights) = fork_fixture();
-        let cs = sha256_bytes(&config);
-        let ws = sha256_bytes(&weights);
-        let pin = fork_pin(&config, &weights, &cs, &ws);
-        let (base, server) = serve_paths(fork_routes(&config, &weights), 2);
-        let (c, w) = pin.urls_with_base(&base).unwrap();
-        let dir = store.revision_dir(FORK_MODEL_ID, &pin.revision());
-        let installed = download_pinned_fork(&pin, &store, &c, &w, |_, _| {}, &|| false).unwrap();
-        server.join().unwrap();
-        assert_eq!(installed.path, dir);
-        assert_eq!(installed.sha256, ws);
-        assert!(store.is_ready(FORK_MODEL_ID, &pin.revision()));
-        assert_eq!(store.list_installed().unwrap().len(), 1);
-        assert!(verify_pinned_fork(&pin, &dir).is_ok());
-        assert!(
-            download_pinned_fork(
-                &pin,
-                &store,
-                "unreachable",
-                "unreachable",
-                |_, _| {},
-                &|| false
-            )
-            .is_ok()
-        );
-        let mut marker: ReadyMarker =
-            serde_json::from_slice(&std::fs::read(dir.join(READY_MARKER)).unwrap()).unwrap();
-        marker.sha256 = "a".repeat(64);
-        write_marker(&dir, &marker).unwrap();
-        assert!(verify_pinned_fork(&pin, &dir).is_err());
-        assert!(
-            download_pinned_fork(
-                &pin,
-                &store,
-                "unreachable",
-                "unreachable",
-                |_, _| {},
-                &|| false
-            )
-            .is_err()
-        );
-        assert!(dir.join(CONFIG_FILE).is_file());
-    }
-    #[test]
-    fn fork_pin_rejects_bad_manifest_and_weights_before_ready() {
-        let root = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(root.path().join("app"));
-        let (config, weights) = fork_fixture();
-        let cs = sha256_bytes(&config);
-        let ws = sha256_bytes(&weights);
-        let pin = fork_pin(&config, &weights, &cs, &ws);
-        let mut corrupt = config.clone();
-        corrupt[0] ^= 1;
-        let (base, server) = serve_paths(fork_routes(&corrupt, &weights), 1);
-        let (c, w) = pin.urls_with_base(&base).unwrap();
-        assert!(download_pinned_fork(&pin, &store, &c, &w, |_, _| {}, &|| false).is_err());
-        server.join().unwrap();
-        assert!(!store.is_ready(FORK_MODEL_ID, &pin.revision()));
-        assert!(store.list_installed().unwrap().is_empty());
-        let mut corrupt = weights.clone();
-        corrupt[0] ^= 1;
-        let (base, server) = serve_paths(fork_routes(&config, &corrupt), 2);
-        let (c, w) = pin.urls_with_base(&base).unwrap();
-        assert!(download_pinned_fork(&pin, &store, &c, &w, |_, _| {}, &|| false).is_err());
-        server.join().unwrap();
-        assert!(store.list_installed().unwrap().is_empty());
-        assert!(
-            download_pinned_fork(
-                &pin,
-                &store,
-                "unreachable",
-                "unreachable",
-                |_, _| {},
-                &|| true
-            )
-            .is_err()
-        );
-        assert!(store.list_installed().unwrap().is_empty());
-        assert!(std::fs::read_dir(store.root()).unwrap().all(|e| {
-            !e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".fork-download-")
-        }));
-        let mut invalid: Value = serde_json::from_slice(&config).unwrap();
-        invalid["min_client_version"] = serde_json::json!("1.5.0-rc.1");
-        let invalid = serde_json::to_vec(&invalid).unwrap();
-        let is = sha256_bytes(&invalid);
-        let pin = fork_pin(&invalid, &weights, &is, &ws);
-        let (base, server) = serve_paths(fork_routes(&invalid, &weights), 1);
-        let (c, w) = pin.urls_with_base(&base).unwrap();
-        assert!(download_pinned_fork(&pin, &store, &c, &w, |_, _| {}, &|| false).is_err());
-        server.join().unwrap();
-        assert!(store.list_installed().unwrap().is_empty());
-    }
 
     #[test]
     fn migrates_legacy_models_models_directory() {

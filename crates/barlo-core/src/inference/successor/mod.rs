@@ -331,3 +331,6 @@ impl Inputs {
         Ok(())
     }
 }
+
+#[cfg(feature = "local-judged")]
+pub mod research_bridge;

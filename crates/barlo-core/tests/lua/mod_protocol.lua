@@ -57,6 +57,13 @@ files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"poll_ms":200
 for i=1,3 do M.update(0.016); time = time + 0.016 end
 assert(files['barlo_state.json'], 'state should be written')
 assert(files['barlo_state.json']:find('"action_protocol":1', 1, true))
+local original_state_table = B.state_table
+B.state_table = function() return {state='SELECTING_HAND', az={public_run={version=2,known=true}}} end
+time = time + 2.1; M.update(0.016)
+assert(files['barlo_state.json']:find('"action_protocol":2', 1, true), 'known v2 journal must advertise ordered protocol')
+B.state_table = original_state_table
+time = time + 2.1; M.update(0.016)
+assert(files['barlo_state.json']:find('"action_protocol":1', 1, true), 'unknown journal must retain legacy protocol')
 local sec, frac = math.modf(time)
 local now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
 files['barlo_cmd.json'] = string.format('{"protocol":1,"id":7,"ts_ms":%d,"action":{"type":"play","cards":[1]},"expected":{"mod_sig":"sig1","phase":"selecting_hand"}}', now)
@@ -204,22 +211,15 @@ print('main protocol ok')
 
 -- A v5 action cannot run on loss of the witnessed history.
 B.evidence = function() return {known=false,version=1} end
-files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq)
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
 for i = 1, 5 do M.update(0.016); time = time + 0.016 end
 local rejected = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
 assert(rejected.id == 13 and rejected.protocol == 2 and not rejected.ok and cash_calls == 1)
 B.evidence = function() return {known=true,version=2} end
-files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq)
+files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
 for i = 1, 12 do M.update(0.016); time = time + 0.016 end
 local accepted = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
-assert(accepted.id == 14 and accepted.protocol == 2 and accepted.ok and accepted.settled and cash_calls == 2)
-local settled_state = require('barlo_client_json').decode(files['barlo_state.json'])
-assert(accepted.state_seq == settled_state.seq and accepted.state_sig == settled_state.mod_sig and accepted.state_ts == settled_state.ts)
--- Even an unchanged signature cannot authorize an old successor sequence.
-files['barlo_cmd.json'] = string.format('{"protocol":2,"id":15,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"seq":%d,"mod_sig":"sig7"}}', now, M.state.seq-1)
-for i=1,5 do M.update(0.016); time=time+0.016 end
-local oldseq = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
-assert(oldseq.id==15 and not oldseq.ok and cash_calls==2)
+assert(accepted.id == 14 and accepted.protocol == 2 and accepted.ok and cash_calls == 2)
 
 local act = require("barlo_client_act")
 B.evidence = function() return {known = true} end
@@ -287,18 +287,3 @@ G:start_run({})
 G.FUNCS.select_blind = nil
 bridge.install_evidence()
 assert(not bridge.evidence().known)
-
--- Highlight selection is transient and absent from the physical state signature.
-B.evidence = function() return {known=true,version=2} end
-G.STATES.SELECTING_HAND=2
-G.STATE = G.STATES.SELECTING_HAND
-G.hand = area({card("A",1),card("B",2),card("C",3)})
-local prep = act.prepare({type="discard",cards={1,3}},true)
-assert(act.verify_prepared(prep))
-G.hand.highlighted={G.hand.cards[1],G.hand.cards[2]}
-assert(not act.verify_prepared(prep))
-G.hand.highlighted={G.hand.cards[1],G.hand.cards[3]}
-assert(act.verify_prepared(prep))
-G.hand.cards[3]=card("C",3)
-assert(not act.verify_prepared(prep))
-print("exact successor receipt/highlight guards ok")

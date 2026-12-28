@@ -168,7 +168,7 @@ impl StateSummary {
     }
 }
 
-pub(crate) fn pretty_key(key: &str) -> String {
+pub fn pretty_key(key: &str) -> String {
     if key.is_empty() {
         return String::new();
     }

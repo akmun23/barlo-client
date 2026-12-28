@@ -518,16 +518,10 @@ fn read_tags(j: &Value) -> Result<Tags, DumpError> {
 		for slot in BlindSlot::ALL {
 			hands[slot] = opt_named(c, slot.name(), HandType::from_name)?;
 		}
-		let ante = int(c, "ante")?;
-		// A Lua map cannot contain the same ante twice. Never silently collapse
-		// duplicated evidence when canonicalizing its serialization.
-		if orbital_choices
-			.iter()
-			.any(|o: &OrbitalChoices| o.ante == ante)
-		{
-			return Err(bad("orbital_choices duplicate ante", c));
-		}
-		orbital_choices.push(OrbitalChoices { ante, hands });
+		orbital_choices.push(OrbitalChoices {
+			ante: int(c, "ante")?,
+			hands,
+		});
 	}
 	Ok(Tags {
 		last_id: num::index32(held.len()),

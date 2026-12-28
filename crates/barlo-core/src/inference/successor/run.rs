@@ -5,7 +5,7 @@ use crate::Result;
 use serde::Deserialize;
 use serde_json::Value;
 use successor_sim::{Action, Game, balatro::BalEnv};
-mod public_run_v2;
+pub(super) mod public_run_v2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -353,7 +353,7 @@ end
 
 -- Public-run protocol 1. The complete journal travels with each dump so a
 -- restarted reader never depends on the polling interval or an old save.
-local run, start_hook, witness_origin_and_art
+local run, start_hook
 local invalid_reason = "no witnessed run"
 local invalid_prefix, invalid_matched_prefix
 local resume_pending, last_valid_checkpoint
@@ -568,99 +568,6 @@ local function hook(name)
   G.FUNCS[name] = hooks[name]
 end
 
--- Only known vanilla display-only constructors. The ordinary shop/card
--- creation callbacks are NOT here. Temporary Card objects consume global
--- sort IDs even when none enter any owned area. Record each actual call.
-local display_hooks = {}
-local display_specs = {
-  {"ui", "view_deck", "view_deck", 512}, {"ui", "used_vouchers", "used_vouchers", 32},
-  {"global", "create_UIBox_hand_tip", "hand_tip", 5}, {"global", "create_UIBox_usage", "usage", 10},
-  {"global", "create_UIBox_your_collection_jokers", "collection_jokers", 512},
-  {"global", "create_UIBox_your_collection_tarots", "collection_tarots", 512},
-  {"global", "create_UIBox_your_collection_boosters", "collection_boosters", 512},
-  {"global", "create_UIBox_your_collection_planets", "collection_planets", 512},
-  {"global", "create_UIBox_your_collection_spectrals", "collection_spectrals", 512},
-  {"global", "create_UIBox_your_collection_vouchers", "collection_vouchers", 512},
-  {"global", "create_UIBox_your_collection_seals", "collection_seals", 512},
-  {"global", "create_UIBox_your_collection_enhancements", "collection_enhance", 512},
-  {"global", "create_UIBox_your_collection_editions", "collection_editions", 512},
-  {"global", "create_UIBox_your_collection_decks", "collection_decks", 512},
-  {"func", "your_collection_joker_page", "collection_joker_page", 512},
-  {"func", "your_collection_tarot_page", "collection_tarot_page", 512},
-  {"func", "your_collection_spectral_page", "collection_spectral_page", 512},
-  {"func", "your_collection_booster_page", "collection_booster_page", 512},
-  {"func", "your_collection_voucher_page", "collection_voucher_page", 512},
-}
-local display_zones = {"deck", "hand", "play", "discard", "jokers", "consumeables", "shop_jokers", "shop_vouchers", "shop_booster", "pack_cards"}
-local function valid_counter(n) return type(n)=="number" and n>=0 and n<=4294967295 and n==math.floor(n) end
-local function display_persistent()
-  local x={zones={}, owned={}, count=0}
-  for _, name in ipairs(display_zones) do
-    local row={}
-    for i, card in ipairs(G[name] and G[name].cards or {}) do
-      assert(valid_counter(card.sort_id) and card.sort_id>0)
-      row[i]={card=card, id=card.sort_id}
-    end
-    x.zones[name]=row
-  end
-  -- View Deck sorts G.playing_cards by suit, but not the physical areas.
-  -- Require the same owned object identity set, not its presentation order.
-  for _, card in pairs(G.playing_cards or {}) do
-    assert(valid_counter(card.sort_id) and card.sort_id>0 and not x.owned[card])
-    x.owned[card]=card.sort_id;x.count=x.count+1
-  end
-  return x
-end
-local function display_same(a,b)
-  if a.count~=b.count then return false end
-  for card,id in pairs(a.owned) do if b.owned[card]~=id then return false end end
-  for _,name in ipairs(display_zones) do
-    local x,y=a.zones[name],b.zones[name]
-    if #x~=#y then return false end
-    for i,v in ipairs(x) do if v.card~=y[i].card or v.id~=y[i].id then return false end end
-  end
-  return true
-end
-local function hook_display(owner,name,source,bound)
-  if not owner then return end
-  local original=owner[name]
-  if original==display_hooks[source] then return end
-  if display_hooks[source] then invalidate("display allocator hook changed: "..source) end
-  if type(original)~="function" then return end
-  local wrapped=function(...)
-    if not run or run.display_inside then return original(...) end
-    local prior=run
-    local ok, snapshot, before, state = pcall(function()
-      assert(not run.inside and B.screen()==nil and B.is_decision_state() and B.stable_state()
-        and (G.GAME.STOP_USE or 0)==0 and run.game==G.GAME and run.profile_slot==G.SETTINGS.profile)
-      witness_origin_and_art()
-      sync()
-      assert(valid_counter(G.sort_id))
-      return display_persistent(),G.sort_id,G.STATE
-    end)
-    local initial_counter=G.sort_id
-    prior.display_inside=true
-    local function finish(...)
-      prior.display_inside=false
-      if run~=prior then return ... end
-      if G.sort_id==initial_counter then return ... end
-      if not ok or not pcall(function()
-        assert(G.GAME==prior.game and G.STATE==state and G.SETTINGS.profile==prior.profile_slot)
-        assert(valid_counter(G.sort_id) and G.sort_id>before)
-        local count=G.sort_id-before
-        assert(count<=bound and display_same(snapshot,display_persistent()))
-        if source=="view_deck" then assert(count==snapshot.count) end
-        record("ui_alloc "..source.." "..before.." "..G.sort_id.." "..count)
-        sync_profile()
-      end) then invalidate("display allocation observation refused: "..source) end
-      return ...
-    end
-    return finish(original(...))
-  end
-  display_hooks[source]=wrapped
-  owner[name]=wrapped
-end
-
 function B.install_evidence()
   if not (G and G.FUNCS and Game and type(Game.start_run) == "function") then return end
   if Game.start_run ~= start_hook then
@@ -689,11 +596,6 @@ function B.install_evidence()
     Game.start_run = start_hook
     if B.accept_boundary then B.accept_boundary(Game, "start_run", original, start_hook) end
   end
-  for _, spec in ipairs(display_specs) do
-    local owner
-    if spec[1]=="ui" then owner=G.UIDEF elseif spec[1]=="func" then owner=G.FUNCS else owner=_G end
-    hook_display(owner,spec[2],spec[3],spec[4])
-  end
   for name in pairs(simple) do hook(name) end
   for _, name in ipairs({"play_cards_from_highlighted", "discard_cards_from_highlighted",
                          "use_card", "sell_card", "buy_from_shop"}) do hook(name) end
@@ -715,7 +617,7 @@ function B.order_evidence(kind)
   end) then invalidate("order observation refused") end
 end
 
-witness_origin_and_art = function()
+local function witness_origin_and_art()
   if not run.initial_sort_id then
     assert(#run.events == 0 and G.STATE == G.STATES.BLIND_SELECT and
       G.GAME.round == 0 and G.GAME.round_resets.ante == 1)

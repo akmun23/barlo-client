@@ -128,13 +128,16 @@ local function write_state(increment_seq)
     else
       state_tbl = B.state_table()
     end
+    local evidence = state_tbl and state_tbl.az and state_tbl.az.public_run
+    local protocol = (not screen and evidence and evidence.version == 2 and evidence.known)
+      and SUCCESSOR_PROTOCOL or ACTION_PROTOCOL
     local payload = {
       seq = next_seq,
       ts = now_ms(),
       profile = tostring(G.SETTINGS.profile or ""),
       game_version = game_version(),
       mod_version = MOD_VERSION,
-      action_protocol = ACTION_PROTOCOL,
+      action_protocol = protocol,
       mod_sig = B.state_signature(),
       screen = screen,
       control = screen and B.control_info() or nil,
@@ -147,8 +150,6 @@ local function write_state(increment_seq)
     local ok_write, err_write = love.filesystem.write("barlo_state.json", encoded)
     if ok_write == false then error(err_write or "write failed") end
     state.seq = next_seq
-    state.last_written_sig = payload.mod_sig
-    state.last_written_ts = payload.ts
     if B.persist_checkpoint then
       local saved, err = pcall(B.persist_checkpoint,payload)
       if not saved then log("journal checkpoint failed: " .. tostring(err)) end
@@ -176,8 +177,7 @@ local function write_ack(cmd, ok, err, settled)
     ok = ok == true,
     settled = settled == true,
     state_seq = state.seq,
-    state_ts = settled and state.last_written_ts or now_ms(),
-    state_sig = settled and ok and state.last_written_sig or nil,
+    state_ts = now_ms(),
   }
   if err then payload.error = tostring(err) end
   pcall(function()
@@ -206,13 +206,13 @@ local function validate_command(cmd)
   if cmd.protocol == SUCCESSOR_PROTOCOL then
     local evidence = B.evidence and B.evidence()
     if not (type(cmd.expected) == "table" and type(cmd.expected.mod_sig) == "string" and
-            evidence and evidence.version == 2 and evidence.known and type(cmd.expected.seq) == "number" and cmd.expected.seq == state.seq) then
+            evidence and (evidence.version == 1 or evidence.version == 2) and evidence.known) then
       return false, "missing successor signature or run history"
     end
   elseif cmd.protocol ~= ACTION_PROTOCOL then
     return false, "unsupported action protocol " .. tostring(cmd.protocol)
   end
-  if type(cmd.id) ~= "number" or cmd.id ~= math.floor(cmd.id) or cmd.id < 1 or cmd.id > 9007199254740991 then
+  if type(cmd.id) ~= "number" or cmd.id ~= math.floor(cmd.id) then
     return false, "command id must be an integer"
   end
   if cmd.id == state.last_cmd_id then return false, "duplicate command id" end
@@ -318,7 +318,7 @@ local function step_action(t)
   end
   if act.phase == "pre_settle" then
     if B.quiet >= 3 then
-      if act.cmd.protocol == SUCCESSOR_PROTOCOL and (act.pre_sig ~= B.state_signature() or not A.verify_prepared(act.prep)) then
+      if act.cmd.protocol == SUCCESSOR_PROTOCOL and act.pre_sig ~= B.state_signature() then
         write_ack(act.cmd, false, "game state changed during successor preparation", false)
         state.act = nil
         return
@@ -338,11 +338,6 @@ local function step_action(t)
       act.executed_at = t
     end
   elseif act.phase == "ready" then
-    if act.cmd.protocol == SUCCESSOR_PROTOCOL and (act.pre_sig ~= B.state_signature() or not A.verify_prepared(act.prep)) then
-      write_ack(act.cmd, false, "game state changed during successor preparation", false)
-      state.act = nil
-      return
-    end
     if act.cmd.action and act.cmd.action.type == "start_new_run" then
       -- Release the previous run's protection before deleting its save and
       -- starting the new run; re-protect the new run below.
