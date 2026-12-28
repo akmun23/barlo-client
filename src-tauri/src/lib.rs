@@ -720,13 +720,11 @@ async fn check_app_update_inner(
     record_error: bool,
 ) -> AppUpdateStatus {
     if fork_manual_release() {
-        if record_error {
-            if let Ok(mut rt) = inner.app_update.lock() {
-                rt.error = Some(
-                    "Fork prerelease updates are manual downloads from the fork's Releases page."
-                        .into(),
-                );
-            }
+        if record_error && let Ok(mut rt) = inner.app_update.lock() {
+            rt.error = Some(
+                "Fork prerelease updates are manual downloads from the fork's Releases page."
+                    .into(),
+            );
         }
         return app_update_status(inner);
     }
