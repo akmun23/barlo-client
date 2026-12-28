@@ -239,10 +239,10 @@ pub fn replay(dump: &Value) -> Result<(Game, bool, bool), String> {
                 }
             }
         }
-        if let Some(id) = bound_art {
-            if first_regular_buffoon(&game) == Some(id) {
-                witnessed_art = true
-            }
+        if let Some(id) = bound_art
+            && first_regular_buffoon(&game) == Some(id)
+        {
+            witnessed_art = true
         }
     }
     if bound_art.is_some() && !witnessed_art {
@@ -269,12 +269,11 @@ pub fn replay(dump: &Value) -> Result<(Game, bool, bool), String> {
     if actual_offset != offset {
         return Err("card identity origin changed".into());
     }
-    if norm != replayed {
-        if let Some(id) = bound_art {
-            if let Some((exact, _, _)) = art::exact_first_buffoon_art(&norm, &replayed, Some(id)) {
-                norm = exact;
-            }
-        }
+    if norm != replayed
+        && let Some(id) = bound_art
+        && let Some((exact, _, _)) = art::exact_first_buffoon_art(&norm, &replayed, Some(id))
+    {
+        norm = exact;
     }
     if norm != replayed {
         let field = norm
