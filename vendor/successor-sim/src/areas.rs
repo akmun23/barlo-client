@@ -58,6 +58,15 @@ impl Limit {
 		self.real += delta;
 		self.limit = self.real.max(0.0);
 	}
+
+	/// Vanilla Joker/consumable slot changes mutate `card_limit` directly.
+	/// Those areas have no separate `real_card_limit`; the dump importer
+	/// defaults it to the current card limit. Keep the canonical bookkeeping
+	/// in sync without altering capacity or clamping semantics.
+	pub(crate) fn change_slots(&mut self, delta: f64) {
+		self.limit += delta;
+		self.real = self.limit;
+	}
 }
 
 /// The limits of the joker and the consumable area, the areas a Negative
@@ -1235,6 +1244,17 @@ mod tests {
 	fn sorted(mut cards: Vec<PlayingCard>, order: HandSort) -> Vec<PlayingCard> {
 		cards.sort_by(|a, b| b.nominal(order).total_cmp(&a.nominal(order)));
 		cards
+	}
+
+	#[test]
+	fn direct_nonhand_slots_track_canonical_limit_without_clamping() {
+		let mut slots = Limit::new(2.0);
+		slots.change_slots(1.0); // Crystal Ball or a Negative card.
+		assert_eq!(slots, Limit::new(3.0));
+		slots.change_slots(-1.0);
+		assert_eq!(slots, Limit::new(2.0));
+		slots.change_slots(-3.0); // Direct card_limit mutation, not hand change_size.
+		assert_eq!(slots, Limit::new(-1.0));
 	}
 
 	#[test]

@@ -341,84 +341,123 @@ fn companion_mod_profile_guard_protects_and_restores_profile() {
         return;
     }
     let script = r#"
-      local saved_calls = 0
-      local function noop() end
-      local function copy(t)
-        if type(t) ~= 'table' then return t end
-        local o = {}
-        for k, v in pairs(t) do o[k] = copy(v) end
-        return o
+      local sent, calls = {}, {}
+      local function counted(name, fn)
+        return function(...)
+          calls[name] = (calls[name] or 0) + 1
+          if fn then return fn(...) end
+        end
       end
       local red = { key = 'b_red', order = 1, unlocked = true, discovered = true }
       local blue = { key = 'b_blue', order = 2, unlocked = false, discovered = false }
-      local joker = { key = 'j_joker', order = 1, unlocked = true, discovered = true }
       local profile = { career_stats = { c_wins = 2 }, MEMORY = { deck = 'Red Deck' }, last_choices = { deck_choice = 'b_red' } }
+      -- LÖVE Channels are userdata, not mutable Lua tables. Methods must
+      -- receive the real userdata, including methods forwarded by the proxy.
+      local channel = newproxy(true)
+      local methods = {}
+      methods.push = function(self, msg) assert(self == channel); sent[#sent+1] = msg; return true end
+      methods.supply = function(self, msg) return methods.push(self, msg) end
+      methods.pop = function(self) assert(self == channel); return 'done' end
+      getmetatable(channel).__index = methods
+      local queued = { GAME = { round = 1 } }
       G = {
-        GAME = { won = false },
-        SETTINGS = { profile = 1 },
-        PROFILES = { [1] = profile },
-        P_CENTERS = { b_red = red, b_blue = blue, j_joker = joker },
-        P_BLINDS = {}, P_TAGS = {}, P_SEALS = {},
-        P_LOCKED = { joker },
-        P_CENTER_POOLS = { Back = { red, blue } },
-        SAVE_MANAGER = { channel = { push = function(_, msg) saved_calls = saved_calls + 1; return msg end } },
+        GAME = { won = false }, SETTINGS = { profile = 1 }, PROFILES = { [1] = profile },
+        P_CENTERS = { b_red = red, b_blue = blue }, P_BLINDS = {}, P_TAGS = {}, P_SEALS = {},
+        P_LOCKED = { blue }, P_CENTER_POOLS = { Back = { red, blue } },
+        SAVE_MANAGER = { channel = channel }, ARGS = { save_run = queued }, FILE_HANDLER = { run = true },
         FUNCS = { start_setup_run = function() return 'setup' end, go_to_menu = function() return 'menu' end },
-        UIDEF = { run_setup = function() return 'run_setup' end },
-        FILE_HANDLER = {},
       }
-      Game = { start_run = function() return 'start' end, main_menu = function() return 'main' end }
-      Controller = { key_hold_update = function() return 'hold' end }
-      convert_save_data, set_discover_tallies, set_profile_progress = noop, noop, noop
-      local unlock_calls, notify_calls, remove_calls = 0, 0, 0
-      unlock_achievement = function() unlock_calls = unlock_calls + 1 end
-      unlock_notify = function() notify_calls = notify_calls + 1 end
-      remove_save = function() remove_calls = remove_calls + 1 end
+      Game = { start_run = function() return 'start' end, main_menu = function() return 'main' end,
+        load_profile = counted('load_profile') }
+      for _, name in ipairs({'unlock_all','load_profile','delete_profile','profile_select'}) do G.FUNCS[name] = counted(name) end
+      discover_card = counted('discover_card', function(card) card.discovered = true end)
+      unlock_card = counted('unlock_card', function(card) card.unlocked = true; discover_card(card) end)
+      check_for_unlock = counted('check_for_unlock', function() unlock_card(blue); table.remove(G.P_LOCKED, 1) end)
+      for _, name in ipairs({'inc_steam_stat','unlock_achievement','unlock_notify','remove_save','notify_alert','send_score',
+        'set_joker_win','set_deck_win','set_challenge_unlock','set_profile_progress','set_discover_tallies'}) do _G[name] = counted(name) end
       local P = dofile('mod/barlo-client/src/profile_guard.lua')
-      P.install_hooks()
+      assert(P.ensure(true) and not P.protected and G.SAVE_MANAGER.channel == channel, 'opt-in must remain untouched')
+      assert(P.install_hooks())
+      assert(G.SAVE_MANAGER.channel:pop() == 'done')
+      local proxy = G.SAVE_MANAGER.channel
+      inc_steam_stat(); unlock_achievement(); remove_save()
+      assert(calls.inc_steam_stat == 1 and calls.unlock_achievement == 1 and calls.remove_save == 1)
+      assert(proxy:push({type='save_notify', save_notify='normal'}) and #sent == 1)
 
-      assert(P.protect(true) == false and not P.protected, 'opt-in counting must not protect')
-      assert(P.protect(false) == true and P.protected, 'default must protect')
-      assert(G.F_NO_SAVING == true)
-      profile.career_stats.c_wins = 9
-      profile.MEMORY.deck = 'Blue Deck'
-      profile.last_choices.deck_choice = 'b_blue'
-      blue.unlocked, blue.discovered = true, true
-      G.P_LOCKED = {}
+      -- The actual state journal can attest its outer start-run wrapper.
+      local inner = Game.start_run
+      local outer = function(...) return inner(...) end
+      Game.start_run = outer
+      assert(not P.accept_boundary(Game, 'start_run', function() end, outer))
+      assert(P.accept_boundary(Game, 'start_run', inner, outer))
+      assert(P.ensure(false) and P.protected and P.ensure(false))
+      assert(G.F_NO_SAVING == true and G.F_NO_ACHIEVEMENTS == true)
+      assert(P.ensure(true) and P.protected, 'protection stays active for the remainder of this run')
+      local shadow = G.PROFILES[1]
+      assert(shadow ~= profile)
+      -- Mixed native usage functions must still update G.GAME; only their
+      -- profile writes are sandboxed. Never block Fool/hand-use mechanics.
+      local function use_tarot()
+        G.PROFILES[1].career_stats.c_wins = 9
+        G.GAME.last_tarot_planet = 'c_death'
+      end
+      use_tarot()
+      shadow.MEMORY.deck, shadow.last_choices.deck_choice = 'Blue Deck', 'b_blue'
+      assert(profile.career_stats.c_wins == 2 and G.GAME.last_tarot_planet == 'c_death')
+      check_for_unlock(); unlock_card(blue); discover_card(blue); inc_steam_stat(); unlock_achievement(); unlock_notify(); remove_save()
+      G.FUNCS.unlock_all(); G.FUNCS.load_profile(); Game.load_profile()
+      assert(not blue.unlocked and not blue.discovered and G.P_LOCKED[1] == blue)
+      assert(not calls.check_for_unlock and not calls.unlock_card and not calls.discover_card and not calls.unlock_all and not calls.load_profile)
+      assert(calls.inc_steam_stat == 1 and calls.unlock_achievement == 1 and calls.remove_save == 1)
+      assert(G.FUNCS.start_setup_run() == 'setup' and G.FUNCS.go_to_menu() == 'menu' and P.protected)
+
+      -- Both push and supply go through the guard, including direct native
+      -- userdata pushes, progress/settings snapshots and queued save identity.
+      proxy:push({type='save_notify',save_notify='blocked'})
+      proxy:supply({type='save_metrics',save_metrics={}})
+      proxy:push({type='save_run',profile_num=1,save_table={GAME={round=2}}})
+      assert(#sent == 1)
+      proxy:push({type='save_run',profile_num=1,save_table=queued})
+      assert(#sent == 2 and sent[2].save_table == queued)
+      proxy:push({type='save_progress', save_progress={UDA={b_blue='ud'}, SETTINGS=G.SETTINGS, PROFILE=shadow}})
+      assert(#sent == 3 and sent[3].save_progress.PROFILE.career_stats.c_wins == 2)
+      assert(sent[3].save_progress.PROFILE.MEMORY.deck == 'Blue Deck' and sent[3].save_progress.UDA.b_blue == '')
+      proxy:supply({type='save_settings',profile_num=1,save_settings=G.SETTINGS,save_profile=shadow})
+      assert(#sent == 4 and sent[4].save_profile.career_stats.c_wins == 2)
+      proxy:push({type='save_settings',profile_num=2,save_settings={profile=2}})
+      assert(#sent == 4)
+      -- Do not silently keep executing if another mod replaced the channel.
+      G.SAVE_MANAGER.channel = channel
+      assert(not P.ensure(false) and P.protected)
+      G.SAVE_MANAGER.channel = proxy
+      assert(P.ensure(false))
+
+      G.FILE_HANDLER.progress = true
+      G.ARGS.save_progress = { PROFILE=shadow, UDA={b_blue='ud'}, SETTINGS=G.SETTINGS }
+      G.ARGS.save_run = { GAME = { round = 2 } }
       G.GAME.won = true
-      unlock_achievement(); unlock_notify(); remove_save()
-      assert(unlock_calls == 0 and notify_calls == 0 and remove_calls == 0, 'protected hooks must be blocked')
-
-      -- Saves sent while protected carry the player's profile/unlocks and the
-      -- live next-run choices; queued run saves pass through.
-      local progress = P.outgoing({ type = 'save_progress', save_progress = { UDA = {}, SETTINGS = { GAMESPEED = 2 }, PROFILE = profile } })
-      assert(progress and progress.save_progress.PROFILE.career_stats.c_wins == 2)
-      assert(progress.save_progress.PROFILE.MEMORY.deck == 'Blue Deck')
-      assert(progress.save_progress.PROFILE.last_choices.deck_choice == 'b_blue')
-      assert(progress.save_progress.UDA.j_joker == 'ud')
-      assert(progress.save_progress.UDA.b_blue == '')
-      local settings = P.outgoing({ type = 'save_settings', save_settings = { GAMESPEED = 2 }, profile_num = 1, save_profile = profile })
-      assert(settings and settings.save_profile.career_stats.c_wins == 2)
-      assert(settings.save_profile.MEMORY.deck == 'Blue Deck')
-      local run = { type = 'save_run', save_table = { GAME = { round = 1 } } }
-      assert(P.outgoing(run) == run, 'queued player run save passes through')
-      assert(P.outgoing({ type = 'kill' }) == nil, 'other saves are dropped while protected')
-
-      -- The New Run screen sees the player's profile without leaving protection.
-      assert(G.UIDEF.run_setup() == 'run_setup')
-      assert(blue.unlocked == false and profile.career_stats.c_wins == 2 and P.protected)
-
-      -- Leaving the run releases and restores the player's state.
-      assert(Game.start_run() == 'start')
-      assert(not P.protected and G.F_NO_SAVING == nil)
-      assert(profile.career_stats.c_wins == 2 and profile.MEMORY.deck == 'Blue Deck')
-      assert(blue.unlocked == false and G.P_LOCKED[1] == joker and G.GAME.won == false)
-
-      -- Holding R while protected also releases before the game restarts.
-      assert(P.protect(false))
-      profile.career_stats.c_wins = 7
-      local c = { held_key_times = { r = 0.8 }, locks = {} }
-      Controller.key_hold_update(c, 'r', 0.1)
-      assert(not P.protected and profile.career_stats.c_wins == 2)
+      assert(Game.start_run() == 'start' and not P.protected)
+      assert(G.PROFILES[1] == profile and profile.career_stats.c_wins == 2 and profile.MEMORY.deck == 'Blue Deck')
+      assert(G.GAME.won and G.GAME.last_tarot_planet == 'c_death', 'run-local state must not be rewritten')
+      assert(not G.F_NO_SAVING and not G.F_NO_ACHIEVEMENTS)
+      assert(G.ARGS.save_progress.PROFILE == profile and G.ARGS.save_progress.UDA.b_blue == '' and not G.FILE_HANDLER.run)
+      check_for_unlock(); assert(blue.unlocked and blue.discovered and #G.P_LOCKED == 0, 'counted run retains vanilla progression')
+      assert(P.ensure(false))
+      -- Unknown unlocks must fail closed, never be blindly rolled back.
+      blue.discovered = false
+      assert(not P.ensure(false) and P.protected)
+      assert(Game.main_menu() == 'main' and not P.protected and not blue.discovered)
+      local original = discover_card
+      discover_card = nil
+      assert(not P.ensure(false) and not P.protected and G.PROFILES[1] == profile, 'missing hook must refuse protected mode')
+      assert(P.ensure(true))
+      discover_card = original
+      assert(P.ensure(false))
+      P.release()
+      -- A table channel is also supported on an unprotected manager replacement.
+      G.SAVE_MANAGER.channel = { push = function(_, msg) sent[#sent+1] = msg; return true end }
+      assert(P.ensure(false) and P.protected)
+      P.release()
     "#;
     let out = Command::new("luajit")
         .arg("-e")

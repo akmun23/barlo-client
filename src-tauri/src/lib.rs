@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(feature = "local-judged")]
+mod local_judged;
+
 const APP_IDENTIFIER: &str = "com.nickzltk.barlo-client";
 
 fn default_auto_delay_ms() -> u64 {
@@ -196,6 +199,8 @@ struct Inner {
     registry_error: Mutex<Option<String>>,
     pending_updates: Mutex<Vec<ModelUpdate>>,
     engine: Mutex<Option<CachedEngine>>,
+    #[cfg(feature = "local-judged")]
+    judged: local_judged::JudgedMode,
     downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     autoplay: Mutex<AutoplayController>,
     recommend_memory: Mutex<ReorderMemory>,
@@ -362,6 +367,8 @@ impl Inner {
             registry_error: Mutex::new(None),
             pending_updates: Mutex::new(Vec::new()),
             engine: Mutex::new(None),
+            #[cfg(feature = "local-judged")]
+            judged: local_judged::JudgedMode::new(),
             downloads: Mutex::new(HashMap::new()),
             autoplay: Mutex::new(autoplay),
             recommend_memory: Mutex::new(ReorderMemory::default()),
@@ -1377,6 +1384,9 @@ fn action_capability_error(latest: Option<&Latest>) -> Option<String> {
                 .into(),
         );
     };
+    if l.successor && l.input.is_some() && l.action_protocol != Some(SUCCESSOR_ACTION_PROTOCOL) {
+        return Some("Successor play needs the current Client Bridge action protocol 2. Repair in Setup, then restart Balatro.".into());
+    }
     if mod_supports_actions(l.mod_version.as_deref(), l.action_protocol) && l.mod_sig.is_some() {
         return None;
     }
@@ -1493,6 +1503,13 @@ fn autoplay_fail(inner: &Inner, ctl: &mut AutoplayController, msg: String) {
     inner.log.log("warn", &format!("autoplay paused: {msg}"));
 }
 
+fn replan_after_stale(ctl: &mut AutoplayController) {
+    ctl.status = "idle".into();
+    ctl.message = Some("Game changed — replanning…".into());
+    ctl.last_error = None;
+    ctl.next_auto_at = if ctl.auto && ctl.auto_running { Some(now_ms() + 200) } else { None };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_action_command(
     inner: &Inner,
@@ -1503,6 +1520,11 @@ fn send_action_command(
     label: String,
     context: String,
 ) -> Result<(), String> {
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() && !local_judged::current(inner, latest) {
+        replan_after_stale(ctl);
+        return Ok(());
+    }
     let _ = std::fs::remove_file(ack_path(paths));
     set_mod_actions_allowed(&paths.save_dir, true).map_err(|e| e.to_string())?;
 
@@ -1639,16 +1661,23 @@ fn execute_cycle(
     } else {
         ctl.status = "thinking".into();
         ctl.message = Some("Thinking…".into());
-        let rec = recommend_for_latest(inner, latest).map_err(|(_, msg)| msg)?;
+        let rec = match recommend_for_latest(inner, latest) {
+            Ok(rec) => rec,
+            Err((kind, _)) if kind == "stale" => {
+                replan_after_stale(ctl);
+                return Ok(());
+            }
+            Err((_, msg)) => return Err(msg),
+        };
         let still_current = inner
             .latest
             .lock()
             .ok()
             .and_then(|l| l.clone())
-            .is_some_and(|l| l.fingerprint == latest.fingerprint);
+            .is_some_and(|l| !l.stale && l.seq == latest.seq && l.fingerprint == latest.fingerprint
+                && l.mod_sig == latest.mod_sig && l.action_protocol == latest.action_protocol);
         if !still_current {
-            ctl.status = "idle".into();
-            ctl.message = None;
+            replan_after_stale(ctl);
             return Ok(());
         }
         ctl.reorder_memory.observe(&latest.summary);
@@ -1861,6 +1890,10 @@ fn autoplay_loop(inner: Arc<Inner>) {
 }
 
 fn successor_selected(inner: &Inner) -> bool {
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() {
+        return true;
+    }
     let registry = inner.registry.lock().ok().and_then(|r| r.clone());
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     effective_selection(&inner.store, &settings, registry.as_ref())
@@ -2174,6 +2207,12 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
     let installed = inner.store.list_installed().unwrap_or_default();
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let selection = effective_selection(&inner.store, &settings, registry.as_ref());
+    #[cfg(feature = "local-judged")]
+    let selection = if inner.judged.selected() {
+        Some(local_judged::selection())
+    } else {
+        selection
+    };
     let revision_views =
         |model_id: &str, registry_revision: Option<&str>| -> Vec<InstalledRevisionView> {
             let mut revs: Vec<&InstalledModel> = installed
@@ -2278,6 +2317,10 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             installed_revisions: revisions,
         });
     }
+    #[cfg(feature = "local-judged")]
+    if let Some(card) = inner.judged.card() {
+        cards.push(card);
+    }
     Dashboard {
         paths,
         mod_health: health,
@@ -2291,9 +2334,7 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
             .unwrap_or_else(|_| "waiting".into()),
         watch_error: inner.watch_error.lock().ok().and_then(|e| e.clone()),
         models: cards,
-        successor: selection
-            .as_ref()
-            .is_some_and(|(id, rev, _, _)| inner.store.is_successor_revision(id, rev)),
+        successor: successor_selected(inner),
         selected_model: selection.as_ref().map(|s| s.0.clone()),
         selected_revision: selection.as_ref().map(|s| s.1.clone()),
         pending_updates: inner
@@ -2913,6 +2954,18 @@ fn select_model(
     revision: String,
 ) -> Result<(), String> {
     let inner = &state.inner;
+    #[cfg(feature = "local-judged")]
+    let _mode_guard = {
+        let ctl = inner.autoplay.lock().map_err(|_| "autoplay lock".to_string())?;
+        if ctl.auto_running || ctl.in_flight.is_some() {
+            return Err("Stop automatic play before switching model.".into());
+        }
+        if model_id == local_judged::MODEL_ID {
+            inner.judged.select(&revision)?;
+            return Ok(());
+        }
+        ctl
+    };
     if inner.store.ready_model_dir(&model_id, &revision).is_none() {
         return Err("That model revision is not installed.".into());
     }
@@ -2940,6 +2993,8 @@ fn select_model(
         settings.selected_revision = Some(revision);
     }
     inner.save_settings()?;
+    #[cfg(feature = "local-judged")]
+    inner.judged.deselect();
     Ok(())
 }
 
@@ -2947,6 +3002,10 @@ fn recommend_for_latest(
     inner: &Inner,
     latest: &Latest,
 ) -> std::result::Result<Recommendation, (String, String)> {
+    #[cfg(feature = "local-judged")]
+    if inner.judged.selected() {
+        return local_judged::recommend(inner, latest);
+    }
     let registry = inner.registry.lock().ok().and_then(|r| r.clone());
     let settings = inner.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let Some((model_id, revision, display, model_dir)) =
@@ -3064,6 +3123,10 @@ fn recommend_for_latest(
     };
     match recommendation {
         Ok(mut rec) => {
+            #[cfg(feature = "local-judged")]
+            if inner.judged.selected() {
+                return Err(("stale".into(), "Selected model changed during inference.".into()));
+            }
             rec.state.highlighted = rec
                 .action
                 .picks
@@ -3951,6 +4014,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_replan_keeps_autoplay_running_without_action() {
+        let mut ctl = AutoplayController {
+            auto: true, auto_running: true, status: "thinking".into(), ..Default::default()
+        };
+        replan_after_stale(&mut ctl);
+        assert!(ctl.auto_running);
+        assert!(ctl.next_auto_at.is_some());
+        assert!(ctl.in_flight.is_none());
+        assert_eq!(ctl.action_count, 0);
+        ctl.auto = false;
+        replan_after_stale(&mut ctl);
+        assert!(ctl.next_auto_at.is_none());
+    }
 
     #[test]
     fn settings_helper_suppression_defaults_and_round_trips() {

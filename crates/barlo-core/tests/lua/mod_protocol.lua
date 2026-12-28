@@ -17,7 +17,7 @@ function B.is_pack_state() return false end
 package.preload['barlo_client_state'] = function() return B end
 package.preload['barlo_client_act'] = function() return dofile('mod/barlo-client/src/act.lua') end
 local protect_calls = 0
-package.preload['barlo_client_profile_guard'] = function() return {install_hooks = function() end, protect = function() protect_calls = protect_calls + 1; return false end, release = function() end, protected = false} end
+package.preload['barlo_client_profile_guard'] = function() return {install_hooks = function() end, ensure = function(count) if not count then protect_calls = protect_calls + 1 end; return true end, release = function() end, protected = false} end
 
 local files = {}
 local time = 10.0
@@ -57,6 +57,13 @@ files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"poll_ms":200
 for i=1,3 do M.update(0.016); time = time + 0.016 end
 assert(files['barlo_state.json'], 'state should be written')
 assert(files['barlo_state.json']:find('"action_protocol":1', 1, true))
+local original_state_table = B.state_table
+B.state_table = function() return {state='SELECTING_HAND', az={public_run={version=2,known=true}}} end
+time = time + 2.1; M.update(0.016)
+assert(files['barlo_state.json']:find('"action_protocol":2', 1, true), 'known v2 journal must advertise ordered protocol')
+B.state_table = original_state_table
+time = time + 2.1; M.update(0.016)
+assert(files['barlo_state.json']:find('"action_protocol":1', 1, true), 'unknown journal must retain legacy protocol')
 local sec, frac = math.modf(time)
 local now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
 files['barlo_cmd.json'] = string.format('{"protocol":1,"id":7,"ts_ms":%d,"action":{"type":"play","cards":[1]},"expected":{"mod_sig":"sig1","phase":"selecting_hand"}}', now)
@@ -135,6 +142,15 @@ time = time + 2.0
 for i = 1, 5 do M.update(0.016); time = time + 0.016 end
 sec, frac = math.modf(time)
 now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
+files['barlo_cmd.json'] = string.format('{"protocol":1,"id":110,"ts_ms":%d,"action":{"type":"start_new_run","back":"b_red","stake":8},"expected":{"mod_sig":"sig5","phase":"game_over"}}', now)
+for i = 1, 5 do M.update(0.016); time = time + 0.016 end
+assert(start_calls == 0 and delete_calls == 0, 'protected mode must require manual new run')
+local protected_rejection = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
+assert(protected_rejection.id == 110 and not protected_rejection.ok)
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"ai_runs_count":true,"poll_ms":200}'
+time = time + 2.0
+for i = 1, 3 do M.update(0.016); time = time + 0.016 end
+sec,frac=math.modf(time); now=os.time()*1000+math.floor(frac*1000+0.5)
 files['barlo_cmd.json'] = string.format('{"protocol":1,"id":11,"ts_ms":%d,"action":{"type":"start_new_run","back":"b_red","stake":8},"expected":{"mod_sig":"sig5","phase":"game_over"}}', now)
 for i = 1, 12 do M.update(0.016); time = time + 0.016 end
 assert(delete_calls == 1 and start_calls == 1, 'start_new_run should execute once')
@@ -145,6 +161,9 @@ assert(ack11.ok == true and ack11.id == 11 and ack11.settled == true, 'bad new-r
 -- Asking the AI writes a fresh marker; the mod consumes it and protects the
 -- run even without an action command. Stale markers are ignored.
 protect_calls = 0
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"ai_runs_count":false,"poll_ms":200}'
+time = time + 2.0
+for i=1,3 do M.update(0.016);time=time+0.016 end
 time = time + 0.2
 sec, frac = math.modf(time)
 now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
@@ -196,7 +215,7 @@ files['barlo_cmd.json'] = string.format('{"protocol":2,"id":13,"ts_ms":%d,"actio
 for i = 1, 5 do M.update(0.016); time = time + 0.016 end
 local rejected = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
 assert(rejected.id == 13 and rejected.protocol == 2 and not rejected.ok and cash_calls == 1)
-B.evidence = function() return {known=true,version=1} end
+B.evidence = function() return {known=true,version=2} end
 files['barlo_cmd.json'] = string.format('{"protocol":2,"id":14,"ts_ms":%d,"action":{"type":"cash_out"},"expected":{"mod_sig":"sig7"}}', now)
 for i = 1, 12 do M.update(0.016); time = time + 0.016 end
 local accepted = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
@@ -228,8 +247,8 @@ assert(not pcall(act.prepare, {type="reorder_jokers",order={2,1}}, true))
 
 -- The run journal is independent of the command protocol and of save data.
 local bridge = dofile('mod/barlo-client/src/state.lua')
-Game = {start_run = function(self) self.GAME = {}; return true, 123 end}
-G = setmetatable({P_CENTERS={}, P_TAGS={}, FUNCS = {}, GAME = {}, hand = area({}), jokers = area({})}, {__index = Game})
+Game = {start_run = function(self) self.GAME = {round=0,round_resets={ante=1},tags={}}; self.STATE=self.STATES.BLIND_SELECT; self.sort_id=10; return true, 123 end}
+G = setmetatable({P_CENTERS={}, P_TAGS={}, FUNCS = {}, GAME = {}, hand = area({}), jokers = area({}), SETTINGS={profile=1},STATES={BLIND_SELECT=1},STATE=1,sort_id=10}, {__index = Game})
 G.FUNCS.select_blind = function() G.hand = area({card('a',1),card('b',2),card('c',3)}) end
 G.FUNCS.play_cards_from_highlighted = function() return 'unchanged' end
 bridge.install_evidence()

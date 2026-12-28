@@ -5,6 +5,7 @@ use crate::Result;
 use serde::Deserialize;
 use serde_json::Value;
 use successor_sim::{Action, Game, balatro::BalEnv};
+pub(super) mod public_run_v2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,12 @@ struct Journal {
 impl Inputs {
     pub fn from_dump(dump: &Value) -> Result<Self> {
         let evidence = &dump["az"]["public_run"];
+        if evidence["version"] == 2 {
+            let (game, joker, hand) = public_run_v2::replay(dump).map_err(|e| unsupported(&e))?;
+            let mut env = BalEnv::from_game(game, config(), joker, hand)
+                .map_err(|e| unsupported(&e.to_string()))?;
+            return Self::read(&mut env);
+        }
         if evidence["version"] != 1 {
             return Err(unsupported(
                 "repair the Client Bridge Mod in Setup, restart Balatro and start a new run (public-run v1 required)",

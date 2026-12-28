@@ -27,7 +27,7 @@ pub const MIN_ACTION_MOD_VERSION: &str = "0.5.2";
 
 /// Whether a companion-mod version/capability pair supports action commands.
 pub fn mod_supports_actions(version: Option<&str>, protocol: Option<u32>) -> bool {
-    if protocol != Some(ACTION_PROTOCOL_VERSION) {
+    if !matches!(protocol, Some(ACTION_PROTOCOL_VERSION | SUCCESSOR_ACTION_PROTOCOL)) {
         return false;
     }
     let Some(version) = version else {
@@ -46,7 +46,7 @@ pub fn mod_supports_actions(version: Option<&str>, protocol: Option<u32>) -> boo
     let Some(min) = parse(MIN_ACTION_MOD_VERSION) else {
         return false;
     };
-    v >= min
+    if protocol == Some(SUCCESSOR_ACTION_PROTOCOL) { v >= (0, 5, 5) } else { v >= min }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,6 +1051,9 @@ mod tests {
         assert!(!mod_supports_actions(Some("0.5.2"), None));
         assert!(!mod_supports_actions(None, Some(1)));
         assert!(!mod_supports_actions(Some("0.5.2"), Some(2)));
+        assert!(!mod_supports_actions(Some("0.5.4"), Some(2)));
+        assert!(mod_supports_actions(Some("0.5.5"), Some(2)));
+        assert!(mod_supports_actions(Some("0.5.5"), Some(1)));
     }
 
     #[test]

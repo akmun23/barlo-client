@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Barlo Client",
+  "productName": "Barlo Client (Judged Local Test)",
   "version": "1.4.1",
-  "identifier": "com.nickzltk.barlo-client",
+  "identifier": "com.akmun23.barlo-client",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Barlo Client",
+        "title": "Barlo Client \u2014 Local Judged Test",
         "width": 1120,
         "height": 780,
         "minWidth": 360,
@@ -41,7 +41,7 @@
         "installerHooks": "./windows/hooks.nsh"
       }
     },
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "linux": {
       "deb": {
         "preRemoveScript": "./linux/prerm.sh",

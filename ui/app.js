@@ -1642,7 +1642,7 @@ function recCardHtml(rec, action, confidence, role, kicker, refresh) {
     </div>
     <div class="rec-main-label">${esc(action.label)}</div>
     ${actionOrderHtml(action)}
-    ${confidenceHtml(confidence)}
+    ${rec.model_id === "local-judged-policy" ? `<div class="small muted">Combined judge · no calibrated action confidence</div>` : confidenceHtml(confidence)}
   </div>`;
 }
 
@@ -2366,6 +2366,8 @@ function modelCardHtml(m) {
     downloadBtn = `<button class="primary" data-action="downloadModel" data-model="${esc(m.id)}">${hasInstalled ? "Update" : "Download"} (${esc(downloadSize)})</button>`;
   } else if (!m.downloadable && m.unavailable_reason && /Barlo Client|unsupported/i.test(m.unavailable_reason)) {
     downloadBtn = `<button class="secondary" disabled title="${esc(m.unavailable_reason)}">Update Barlo Client required</button>`;
+  } else if (m.id === "local-judged-policy") {
+    downloadBtn = `<button class="primary" data-action="selectModelOption" data-model="${esc(m.id)}" data-revision="${esc(m.revision)}" ${m.selected ? "disabled" : ""}>${m.selected ? "Selected (judged)" : "Select judged policy"}</button>`;
   } else if (hasInstalled) {
     downloadBtn = `<button class="secondary" disabled>Downloaded</button>`;
   } else {
@@ -2389,7 +2391,7 @@ function modelCardHtml(m) {
           ${downloadBtn}
           ${m.hf_card_url ? `<button class="ghost" data-action="openCard" data-url="${esc(m.hf_card_url)}">Model card</button>` : ""}
           <button class="secondary" data-action="toggleModelInfo" data-model="${esc(m.id)}">Info</button>
-          ${hasInstalled ? `<button class="danger" data-action="deleteModel" data-model="${esc(m.id)}" data-name="${esc(modelDisplayName(m))}" data-revisions="${esc(revisions.map((r) => r.revision).join(","))}">Delete</button>` : ""}
+          ${hasInstalled && m.id !== "local-judged-policy" ? `<button class="danger" data-action="deleteModel" data-model="${esc(m.id)}" data-name="${esc(modelDisplayName(m))}" data-revisions="${esc(revisions.map((r) => r.revision).join(","))}">Delete</button>` : ""}
         </div>
         ${busy ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ""}
         ${!m.downloadable && m.unavailable_reason ? `<div class="small muted" style="margin-top:10px">${esc(m.unavailable_reason)}${hasInstalled ? " Your installed revision stays active and usable." : ""}</div>` : ""}

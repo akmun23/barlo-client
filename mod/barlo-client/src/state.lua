@@ -287,6 +287,7 @@ function B.quiet_now()
     -- screen itself is settled.
     return B.stable_state()
   end
+  if G.CONTROLLER.dragging and G.CONTROLLER.dragging.target then return false end
   local locked = false
   for _, v in pairs(G.CONTROLLER.locks or {}) do if v then locked = true end end
   local paused_or_menu = (G.SETTINGS and G.SETTINGS.paused) or G.OVERLAY_MENU ~= nil
@@ -353,6 +354,18 @@ end
 -- Public-run protocol 1. The complete journal travels with each dump so a
 -- restarted reader never depends on the polling interval or an old save.
 local run, start_hook
+local invalid_reason = "no witnessed run"
+local invalid_prefix, invalid_matched_prefix
+local resume_pending, last_valid_checkpoint
+local checkpoint_store, checkpoint_generation = nil, 0
+local function invalidate(reason)
+  if run then
+    invalid_prefix = run.events
+    invalid_matched_prefix = run.last_matched_command_prefix
+  end
+  run = nil
+  invalid_reason = reason
+end
 local hooks = {}
 local simple = {
   select_blind = "select", skip_blind = "skip", reroll_boss = "reroll_boss",
@@ -391,14 +404,36 @@ local function sync_area(name, area)
   end
 end
 
-local function profile_key()
+local function profile_state()
   local s = {}
   profile_locks(s)
+  return {locked = s.locked, tags_locked = s.tags_locked}
+end
+
+local function profile_key(s)
   return table.concat(s.locked, ",") .. "|" .. table.concat(s.tags_locked, ",")
 end
 
+local function subset(next, previous)
+  local known = {}
+  for _, k in ipairs(previous) do known[k] = true end
+  for _, k in ipairs(next) do if not known[k] then return false end end
+  return true
+end
+
+local function sync_profile()
+  local current = profile_state()
+  if profile_key(current) == profile_key(run.profile) then return end
+  assert(subset(current.locked, run.profile.locked) and subset(current.tags_locked, run.profile.tags_locked))
+  assert(#run.events < 12000)
+  local n = #run.events + 1
+  run.events[n] = {n = n, profile = current}
+  run.profile = current
+end
+
 local function sync()
-  assert(run.game == G.GAME and run.profile == profile_key())
+  assert(run.game == G.GAME and run.profile_slot == G.SETTINGS.profile)
+  sync_profile()
   sync_area("hand", G.hand)
   sync_area("joker", G.jokers)
 end
@@ -444,25 +479,88 @@ end
 local function observe(name, e)
   sync()
   record(code_for(name, e))
+  if name == "skip_blind" then run.observed_skip = true end
+  run.pending_hook, run.pending_buy_use = nil, nil
+  local blind = G.GAME.blind
+  if name == "play_cards_from_highlighted" and blind and
+     blind.name == "The Hook" and not blind.disabled then
+    run.pending_hook = blind
+  elseif name == "buy_from_shop" and e and e.config and e.config.id == "buy_and_use" then
+    local card = e.config.ref_table
+    assert(position(G.shop_jokers, card))
+    run.pending_buy_use = {event = e, card = card}
+  end
   run.hand, run.joker = nil, nil
+end
+
+-- Vanilla Tag:apply_to_run schedules these exact free Booster uses and a
+-- Boss Tag reroll asynchronously inside the original skip transition. They
+-- are not player commands or separate simulator actions. The final replay
+-- still has to match every physical and public field exactly.
+local tag_pack = {p_arcana_mega_1="tag_charm",p_arcana_mega_2="tag_charm",
+  p_celestial_mega_1="tag_meteor",p_celestial_mega_2="tag_meteor",p_spectral_normal_1="tag_ethereal",
+  p_standard_mega_1="tag_standard",p_buffoon_mega_1="tag_buffoon"}
+local function automatic_tag_callback(name, e)
+  if not run.observed_skip then return false end
+  local key
+  if name == "reroll_boss" and G.from_boss_tag == true and e == nil then
+    key = "tag_boss"
+  elseif name == "use_card" then
+    local c = e and e.config and e.config.ref_table
+    if not (c and c.from_tag == true and c.cost == 0 and c.ability and
+      c.ability.set == "Booster" and c.config and not position(G.shop_booster,c) and
+      not position(G.pack_cards,c) and not position(G.consumeables,c)) then return false end
+    key = tag_pack[c.config.center_key]
+  end
+  if not key then return false end
+  -- A real tag remains in G.GAME.tags, marked triggered, until its scheduled
+  -- callback finishes. Object identity disambiguates a Double Tag duplicate.
+  for _, tag in ipairs(G.GAME.tags or {}) do
+    if tag.key == key and tag.triggered == true and not run.automatic_tags[tag] then
+      run.automatic_tags[tag] = true
+      return true
+    end
+  end
+  return false
+end
+
+-- Internal vanilla callbacks which settle the original observed action.
+-- The Hook passes (nil,true) after an observed play, not a player discard.
+-- Buy-and-use passes the identical purchase event/card after leaving shop.
+local function automatic_transition_callback(name, e, internal)
+  if name == "discard_cards_from_highlighted" and e == nil and internal == true and
+     run.pending_hook and run.pending_hook == G.GAME.blind and
+     run.pending_hook.name == "The Hook" and not run.pending_hook.disabled then
+    run.pending_hook = nil
+    return true
+  end
+  local p = run.pending_buy_use
+  if name == "use_card" and internal == true and p and e == p.event and
+     e.config and e.config.ref_table == p.card and e.config.id == "buy_and_use" and
+     not position(G.shop_jokers, p.card) then
+    run.pending_buy_use = nil
+    return true
+  end
+  return automatic_tag_callback(name, e)
 end
 
 local function hook(name)
   local original = G.FUNCS[name]
   if original == hooks[name] then return end
   if type(original) ~= "function" then
-    if hooks[name] then run = nil end
+    if hooks[name] then invalidate("hook changed: " .. name) end
     return
   end
-  if hooks[name] then run = nil end
+  if hooks[name] then invalidate("hook changed: " .. name) end
   hooks[name] = function(...)
     if not run or run.inside then return original(...) end
+    if automatic_transition_callback(name, ...) then return original(...) end
     local before = run
-    if not pcall(observe, name, ...) then run = nil end
+    if not pcall(observe, name, ...) then invalidate("action observation refused: " .. name) end
     before.inside = true
     local function finish(...)
       before.inside = false
-      if select(1, ...) == false then run = nil end
+      if select(1, ...) == false then invalidate("game action refused: " .. name) end
       return ...
     end
     return finish(original(...))
@@ -473,20 +571,30 @@ end
 function B.install_evidence()
   if not (G and G.FUNCS and Game and type(Game.start_run) == "function") then return end
   if Game.start_run ~= start_hook then
-    run = nil
+    invalidate("start hook changed")
     local original = Game.start_run
     start_hook = function(self, args, ...)
-      run = nil
+      invalidate(args and args.savetext and "resumed save: waiting for checkpoint" or "no witnessed run")
+      resume_pending = nil
       local function finish(...)
         if self == G and G.GAME and not (args and (args.savetext or args.challenge)) then
-          local ok, profile = pcall(profile_key)
-          if ok then run = {game = G.GAME, profile = profile, events = {__array = true}} end
+          local ok, profile = pcall(profile_state)
+          if ok then run = {game = G.GAME, profile_slot = G.SETTINGS.profile,
+            initial_profile = profile, profile = profile, events = {__array = true},
+            automatic_tags = {}, last_matched_command_prefix = 0}
+            invalid_prefix, invalid_matched_prefix = nil, nil
+          end
+        elseif self == G and G.GAME and args and args.savetext and not args.challenge then
+          -- The real game may replay a saved ACTION asynchronously. Only
+          -- attempt attachment once the resumed decision has settled.
+          resume_pending = G.GAME
         end
         return ...
       end
       return finish(original(self, args, ...))
     end
     Game.start_run = start_hook
+    if B.accept_boundary then B.accept_boundary(Game, "start_run", original, start_hook) end
   end
   for name in pairs(simple) do hook(name) end
   for _, name in ipairs({"play_cards_from_highlighted", "discard_cards_from_highlighted",
@@ -502,17 +610,215 @@ function B.order_evidence(kind)
     -- an identity permutation needs an extra marker.
     if kind == "reorder_jokers" then
       for i = n + 1, #run.events do
-        if run.events[i].code:match("^move_joker ") then return end
+        if type(run.events[i].code) == "string" and run.events[i].code:match("^move_joker ") then return end
       end
     end
     record(kind)
-  end) then run = nil end
+  end) then invalidate("order observation refused") end
+end
+
+local function witness_origin_and_art()
+  if not run.initial_sort_id then
+    assert(#run.events == 0 and G.STATE == G.STATES.BLIND_SELECT and
+      G.GAME.round == 0 and G.GAME.round_resets.ante == 1)
+    assert(type(G.sort_id) == "number" and G.sort_id >= 0 and G.sort_id == math.floor(G.sort_id))
+    run.initial_sort_id = G.sort_id
+  end
+  if not run.first_buffoon_seen and G.STATE == G.STATES.SHOP and
+     G.GAME.round == 1 and G.GAME.round_resets.ante == 1 and G.GAME.first_shop_buffoon then
+    for _, c in ipairs(G.shop_booster and G.shop_booster.cards or {}) do
+      if c.ability and c.ability.booster_pos == 1 then
+        local k = c.config.center_key
+        if k == "p_buffoon_normal_1" or k == "p_buffoon_normal_2" then
+          run.first_buffoon_seen = true
+          if k == "p_buffoon_normal_2" then
+            assert(type(c.sort_id) == "number" and c.sort_id > 0 and c.sort_id == math.floor(c.sort_id))
+            run.first_buffoon_art = {sort_id = c.sort_id, slot = 1, variant = k}
+          end
+        end
+        break
+      end
+    end
+  end
+end
+
+-- Sidecar-only recovery. Two atomic alternating records hold one witnessed
+-- event list and up to 24 exact settled prefix identities. Unknown snapshots
+-- never replace a checkpoint. The client must still replay and compare every
+-- field before acting on a recovered provisional journal.
+local CHECKPOINT_SLOTS = {"barlo_public_run_checkpoint_a.json", "barlo_public_run_checkpoint_b.json"}
+local CHECKPOINT_MAX = 24
+local CHECKPOINT_BYTES = 8 * 1024 * 1024
+local function sha256(text)
+  return love.data.encode("string", "hex", love.data.hash("sha256", text))
+end
+local function load_checkpoint(slot)
+  local raw = love.filesystem.read(slot)
+  if type(raw) ~= "string" or #raw > CHECKPOINT_BYTES then return nil end
+  local env = json.decode(raw)
+  if type(env) ~= "table" or env.version ~= 1 or type(env.generation) ~= "number" or
+     env.generation < 1 or env.generation ~= math.floor(env.generation) or
+     type(env.payload) ~= "string" or type(env.sha256) ~= "string" or
+     sha256(env.payload) ~= env.sha256 then return nil end
+  local p = json.decode(env.payload)
+  if type(p) ~= "table" or p.version ~= 1 or type(p.identity) ~= "table" or
+     type(p.events) ~= "table" or #p.events > 12000 or type(p.checkpoints) ~= "table" or
+     #p.checkpoints < 1 or #p.checkpoints > CHECKPOINT_MAX then return nil end
+  return {generation = env.generation, payload = p, slot = slot}
+end
+local function load_checkpoints()
+  local records = {}
+  for _, slot in ipairs(CHECKPOINT_SLOTS) do
+    local ok, x = pcall(load_checkpoint, slot)
+    if ok and x then records[#records+1] = x end
+  end
+  table.sort(records, function(a,b) return a.generation > b.generation end)
+  if records[1] then checkpoint_generation = math.max(checkpoint_generation, records[1].generation) end
+  return records
+end
+local function same(a,b) return json.encode(a) == json.encode(b) end
+local function prefix_of(a,b)
+  if #a > #b then return false end
+  for i = 1, #a do if not same(a[i],b[i]) then return false end end
+  return true
+end
+local function identity_from_game()
+  local game = G.GAME
+  return {seed = game.pseudorandom and game.pseudorandom.seed,
+    back = game.selected_back_key and game.selected_back_key.key,
+    stake = game.stake, profile_slot = tostring(G.SETTINGS.profile)}
+end
+local function atomic_checkpoint(payload)
+  -- Check which slot is *actually valid* now; a corrupted newest slot
+  -- must not cause us to overwrite the sole surviving older checkpoint.
+  local valid = load_checkpoints()
+  local next_generation = checkpoint_generation + 1
+  local slot = valid[1] and (valid[1].slot == CHECKPOINT_SLOTS[1] and CHECKPOINT_SLOTS[2] or CHECKPOINT_SLOTS[1]) or CHECKPOINT_SLOTS[2]
+  local tmp = slot .. ".tmp"
+  local text = json.encode(payload)
+  local bytes = json.encode({version = 1,generation = next_generation,payload = text,sha256 = sha256(text)})
+  assert(#bytes <= CHECKPOINT_BYTES)
+  assert(love.filesystem.write(tmp,bytes))
+  assert(love.filesystem.read(tmp) == bytes)
+  -- Replace only the older slot; the other good slot survives any interruption.
+  love.filesystem.remove(slot)
+  local dir = love.filesystem.getSaveDirectory()
+  local ok, err = os.rename(dir .. "/" .. tmp, dir .. "/" .. slot)
+  if not ok then love.filesystem.remove(tmp); error("checkpoint rename failed: " .. tostring(err)) end
+  checkpoint_generation = next_generation
+end
+local function checkpoint_info(c)
+  if not c then return nil end
+  return {count = c.count, seq = c.seq, state = c.state, ante = c.ante, round = c.round}
+end
+function B.persist_checkpoint(payload)
+  if not (payload and payload.state and payload.state.az and payload.state.az.settled and not payload.screen) then return end
+  local journal = payload.state.az.public_run
+  if not (journal and journal.known and journal.version == 2 and run) then
+    -- Diagnosis is never accepted as a checkpoint or used to infer.
+    if journal and journal.reason then
+      local text = json.encode({version = 1,reason = journal.reason,
+        observed_event_prefix = journal.observed_event_prefix,last_matched_command_prefix = journal.last_matched_command_prefix,
+        last_checkpoint = last_valid_checkpoint or json.null,seq = payload.seq})
+      if #text <= CHECKPOINT_BYTES then love.filesystem.write("barlo_public_run_refusal.json",text) end
+    end
+    return
+  end
+  if not checkpoint_store then
+    local records = load_checkpoints()
+    checkpoint_store = records[1] and records[1].payload or nil
+  end
+  local id = identity_from_game()
+  assert(type(id.seed) == "string" and type(id.back) == "string" and type(id.stake) == "number")
+  local c = {count = journal.count,seq = payload.seq,mod_sig = payload.mod_sig,
+    sort_id = payload.state.sort_id,state = payload.state.state,ante = payload.state.ante,round = payload.state.round,
+    current_profile = run.profile,first_buffoon_art = journal.first_buffoon_art,
+    first_buffoon_seen = run.first_buffoon_seen == true,last_matched_command_prefix = run.last_matched_command_prefix or 0}
+  local p = checkpoint_store
+  if not (p and same(p.identity,id) and same(p.initial_profile,journal.initial_profile) and
+          p.initial_sort_id == journal.initial_sort_id and
+          (prefix_of(p.events,journal.events) or prefix_of(journal.events,p.events))) then
+    p = {version = 1,identity = id,initial_profile = journal.initial_profile,
+      initial_sort_id = journal.initial_sort_id,events = {__array=true},checkpoints = {__array=true}}
+  end
+  local ring = {__array=true}
+  for _, old in ipairs(p.checkpoints) do if old.count <= c.count then ring[#ring+1] = old end end
+  if #ring > 0 and same(ring[#ring],c) then last_valid_checkpoint = checkpoint_info(c); return end
+  ring[#ring+1] = c
+  while #ring > CHECKPOINT_MAX do table.remove(ring,1) end
+  local next = {version = 1,identity = id,initial_profile = journal.initial_profile,
+    initial_sort_id = journal.initial_sort_id,events = journal.events,checkpoints = ring}
+  atomic_checkpoint(next)
+  checkpoint_store = next
+  last_valid_checkpoint = checkpoint_info(c)
+end
+local function recover_checkpoint()
+  if resume_pending ~= G.GAME or not B.is_settled() then return false end
+  resume_pending = nil
+  local records = load_checkpoints()
+  local id, cur = identity_from_game(), profile_state()
+  if records[1] then
+    local latest = records[1].payload.checkpoints
+    last_valid_checkpoint = checkpoint_info(latest[#latest])
+  end
+  for _, record in ipairs(records) do
+    local p = record.payload
+    if same(p.identity,id) then
+      for i = #p.checkpoints,1,-1 do
+        local c = p.checkpoints[i]
+        if c.state == B.vanilla_state_name() and c.sort_id == G.sort_id and
+           c.ante == G.GAME.round_resets.ante and c.round == G.GAME.round and
+           same(c.current_profile,cur) and type(c.count) == "number" and c.count >= 0 and c.count <= #p.events and c.count == math.floor(c.count) then
+          local events = {__array=true}
+          local skipped = false
+          for n=1,c.count do events[n] = p.events[n]; if events[n].code == "skip" then skipped = true end end
+          local candidate = {game = G.GAME,profile_slot = G.SETTINGS.profile,initial_profile = p.initial_profile,
+            profile = cur,events = events,initial_sort_id = p.initial_sort_id,
+            first_buffoon_art = c.first_buffoon_art ~= json.null and c.first_buffoon_art or nil,
+            first_buffoon_seen = c.first_buffoon_seen == true,observed_skip = skipped,
+            automatic_tags = {},last_matched_command_prefix = c.last_matched_command_prefix or 0}
+          run = candidate
+          if B.state_signature() == c.mod_sig then
+            -- Rebind physical Lua references only once the resumed public
+            -- decision identity matches; client independently verifies replay.
+            sync_area("hand",G.hand);sync_area("joker",G.jokers)
+            checkpoint_store = p
+            last_valid_checkpoint = checkpoint_info(c)
+            return true
+          end
+          run = nil
+        end
+      end
+    end
+  end
+  invalidate("checkpoint missing or incompatible saved state/allocator")
+  return false
 end
 
 function B.evidence()
-  if run and (run.inside or not pcall(sync)) then run = nil end
-  if not run then return {version = 1, known = false} end
-  return {version = 1, known = true, count = #run.events, events = run.events}
+  if not run and resume_pending and B.is_settled() then
+    local ok = pcall(recover_checkpoint)
+    if not ok then resume_pending = nil; invalidate("checkpoint corrupt or recovery unsupported") end
+  end
+  if run then
+    if run.inside then invalidate("mid-action evidence requested")
+    elseif not pcall(witness_origin_and_art) then invalidate("origin/art witness refused")
+    elseif not pcall(sync) then invalidate("profile/physical synchronization refused") end
+  end
+  if not run then return {version = 2, known = false, reason = invalid_reason,
+    observed_event_prefix = invalid_prefix or json.null,
+    last_matched_command_prefix = invalid_matched_prefix or json.null,
+    last_valid_checkpoint = last_valid_checkpoint or json.null} end
+  return {version = 2, known = true, count = #run.events, events = run.events,
+    initial_profile = run.initial_profile, initial_sort_id = run.initial_sort_id,
+    first_buffoon_art = run.first_buffoon_art or json.null}
+end
+
+-- Diagnostic only: this prefix was attached to a command whose bridge
+-- signature matched; it is not an independent proof and never authorizes
+-- replay when known=false.
+function B.mark_command_prefix()
+  if run then run.last_matched_command_prefix = #run.events end
 end
 
 function B.state_table()

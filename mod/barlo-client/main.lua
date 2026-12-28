@@ -17,10 +17,11 @@ local config = require("barlo_client_config")
 local B = require("barlo_client_state")
 local A = require("barlo_client_act")
 local P = require("barlo_client_profile_guard")
+B.accept_boundary = P.accept_boundary
 local json = require("barlo_client_json")
 pcall(P.install_hooks)
 
-local MOD_VERSION = "0.5.3"
+local MOD_VERSION = "0.5.5"
 local ACTION_PROTOCOL = 1
 local SUCCESSOR_PROTOCOL = 2
 local COMMAND_MAX_AGE_MS = 5000
@@ -94,7 +95,8 @@ local function consume_ai_used_marker()
   end)
   local ts = tonumber(text:match("(%d+)"))
   if ts and math.abs(now_ms() - ts) <= 15000 then
-    P.protect(state.ai_runs_count)
+    local protected, why = P.ensure(state.ai_runs_count)
+    if not protected then log("AI profile protection refused: " .. tostring(why)) end
   end
 end
 
@@ -126,13 +128,16 @@ local function write_state(increment_seq)
     else
       state_tbl = B.state_table()
     end
+    local evidence = state_tbl and state_tbl.az and state_tbl.az.public_run
+    local protocol = (not screen and evidence and evidence.version == 2 and evidence.known)
+      and SUCCESSOR_PROTOCOL or ACTION_PROTOCOL
     local payload = {
       seq = next_seq,
       ts = now_ms(),
       profile = tostring(G.SETTINGS.profile or ""),
       game_version = game_version(),
       mod_version = MOD_VERSION,
-      action_protocol = ACTION_PROTOCOL,
+      action_protocol = protocol,
       mod_sig = B.state_signature(),
       screen = screen,
       control = screen and B.control_info() or nil,
@@ -145,6 +150,10 @@ local function write_state(increment_seq)
     local ok_write, err_write = love.filesystem.write("barlo_state.json", encoded)
     if ok_write == false then error(err_write or "write failed") end
     state.seq = next_seq
+    if B.persist_checkpoint then
+      local saved, err = pcall(B.persist_checkpoint,payload)
+      if not saved then log("journal checkpoint failed: " .. tostring(err)) end
+    end
   end)
   pcall(function()
     if love.filesystem.remove then love.filesystem.remove("barlo_state.lock") end
@@ -197,7 +206,7 @@ local function validate_command(cmd)
   if cmd.protocol == SUCCESSOR_PROTOCOL then
     local evidence = B.evidence and B.evidence()
     if not (type(cmd.expected) == "table" and type(cmd.expected.mod_sig) == "string" and
-            evidence and evidence.version == 1 and evidence.known) then
+            evidence and (evidence.version == 1 or evidence.version == 2) and evidence.known) then
       return false, "missing successor signature or run history"
     end
   elseif cmd.protocol ~= ACTION_PROTOCOL then
@@ -230,6 +239,13 @@ local function validate_command(cmd)
   return true, nil
 end
 
+local function action_protection(cmd)
+  if cmd.action.type == "start_new_run" and not state.ai_runs_count then
+    return false, "start a fresh run manually before protected AI play"
+  end
+  return P.ensure(state.ai_runs_count)
+end
+
 local function begin_command(cmd)
   local valid, why = validate_command(cmd)
   if not valid then
@@ -238,19 +254,20 @@ local function begin_command(cmd)
     write_ack(cmd, false, why, false)
     return false
   end
+  local protected, protection_error = action_protection(cmd)
+  if not protected then
+    remove_file("barlo_cmd.json")
+    state.last_cmd_id = cmd.id
+    write_ack(cmd, false, protection_error or "AI profile protection refused", false)
+    return false
+  end
+  if cmd.protocol == SUCCESSOR_PROTOCOL and B.mark_command_prefix then B.mark_command_prefix() end
   local pok, prep_or_err = pcall(A.prepare, cmd.action, cmd.protocol == SUCCESSOR_PROTOCOL)
   if not pok then
     remove_file("barlo_cmd.json")
     state.last_cmd_id = cmd.id
     write_ack(cmd, false, A.error_text(prep_or_err), false)
     return false
-  end
-  -- A run that uses AI stops counting for the rest of that run unless the
-  -- user opted in (default off, matching upstream AnteZero's "Bot runs count").
-  -- start_new_run protects the new run after Game:start_run has released the
-  -- previous one (see step_action).
-  if cmd.action.type ~= "start_new_run" then
-    P.protect(state.ai_runs_count)
   end
   remove_file("barlo_cmd.json")
   state.last_cmd_id = cmd.id
@@ -291,6 +308,14 @@ local function step_action(t)
     state.act = nil
     return
   end
+  if act.phase == "pre_settle" or act.phase == "ready" then
+    local protected, protection_error = action_protection(act.cmd)
+    if not protected then
+      write_ack(act.cmd, false, protection_error or "AI profile protection refused", false)
+      state.act = nil
+      return
+    end
+  end
   if act.phase == "pre_settle" then
     if B.quiet >= 3 then
       if act.cmd.protocol == SUCCESSOR_PROTOCOL and act.pre_sig ~= B.state_signature() then
@@ -305,7 +330,7 @@ local function step_action(t)
         return
       end
       if act.cmd.action and act.cmd.action.type == "start_new_run" then
-        P.protect(state.ai_runs_count)
+        P.ensure(state.ai_runs_count)
       end
       write_ack(act.cmd, true, nil, false)
       act.phase = "post_settle"
@@ -321,14 +346,14 @@ local function step_action(t)
     local ok, err = pcall(A.execute, act.prep)
     if not ok then
       if act.cmd.action and act.cmd.action.type == "start_new_run" then
-        P.protect(state.ai_runs_count)
+        P.ensure(state.ai_runs_count)
       end
       write_ack(act.cmd, false, A.error_text(err), false)
       state.act = nil
       return
     end
     if act.cmd.action and act.cmd.action.type == "start_new_run" then
-      P.protect(state.ai_runs_count)
+      P.ensure(state.ai_runs_count)
     end
     write_ack(act.cmd, true, nil, false)
     act.phase = "post_settle"
