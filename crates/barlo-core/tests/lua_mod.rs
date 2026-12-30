@@ -326,6 +326,17 @@ fn companion_mod_main_protocol_executes_and_acks_commands() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let out = Command::new("luajit")
+        .arg("crates/barlo-core/tests/lua/sort_evidence.lua")
+        .current_dir(&root)
+        .output()
+        .expect("run luajit sort evidence test");
+    assert!(
+        out.status.success(),
+        "lua sort evidence test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

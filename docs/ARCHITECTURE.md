@@ -79,6 +79,50 @@ identity permutations. Public-run v1 enables command and acknowledgement
 protocol 2 for these decisions. Older models and control screens keep
 protocol 1. The bridge records each gate even when no card moves.
 
+An unreleased public-evidence mode can gather both vanilla hand sorts in Play
+mode. It is not a model action: the bridge sorts by the other mode, sorts back,
+restores physical order and highlights, and witnesses the two sorts and any
+restoration drags in the existing journal. No score, action count, or model
+reorder gate changes. Only settled, witnessed runs with a newly observed
+face-down hand qualify. Advisor mode never sorts. The versioned save config
+`"auto_sort_evidence": 1` explicitly enables this experimental path;
+absent, false, and unknown versions disable it. The current model registry and
+released client do not enable it. A future parity-qualified release must bind
+the acquisition mode to its model evaluation/manifest contract and enable it
+only for compatible models (and clear it when switching to an incompatible
+model). The existing action/observation widths and public journal event schema
+do not change, but this acquisition policy changes the information distribution
+seen by the model. Do not silently enable it for existing deployed v5 models.
+
+### Future face-down Joker popup evidence
+
+The installed vanilla game's `functions/common_events.lua` lines 779–926
+produce scoring status text. They resolve a possibly redirected popup target
+(`extra.focus`), localize the message, skip zero-valued effects, and queue
+non-instant popups. For extra/Joker effects the internal amount is replaced
+with 1 and only the message is displayed; it may be empty. Neither the
+function invocation nor `attention_text` is proof that any text was drawn.
+
+The safe capture point is the two scoring calls into `attention_text`, marked
+only for provenance, then its actual `DynaText` creation
+(`functions/UI_definitions.lua` 883–981), then the completed glyph draw
+(`engine/text.lua` 257–315) and final frame compositing in `game.lua`.
+Only record fully visible nonempty rendered text, with the popup's
+left-to-right Joker slot when the card's rendered sprite is face down.
+Withhold partially animated or occluded text, lost targets, and ambiguous
+visual ordering. Classify a numeric amount/type from the displayed text
+and visible styling only when unambiguous. Never copy raw effect structures,
+calculating Joker identity, hidden face, internal amount, or hidden ID;
+Blueprint/Brainstorm and redirected focus can move the popup to another
+slot. Absence of a popup is not proof of no effect.
+
+This remains an audit, not a feature. A later opt-in diagnostic should
+validate against real rendered frames (instant/delayed, empty/zero,
+canceled/occluded, flipped, copied, repositioned, localized and
+multiple concurrent popups) before enabling capture. Keep it separate from
+the current v5 model inputs/actions and require independent parity
+qualification before training on it.
+
 By default, asking the AI protects the current run's profile progress,
 unlocks, achievements, and stats. The user can opt into counting AI-supported
 runs.

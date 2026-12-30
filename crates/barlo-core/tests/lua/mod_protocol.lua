@@ -52,11 +52,18 @@ G = {
 }
 G.FUNCS.play_cards_from_highlighted = function() play_calls = play_calls + 1; B.__sig = 'sig2'; return true end
 
+local sort_probes = 0
+B.acquire_sort_evidence = function(allowed)
+  assert(allowed)
+  sort_probes = sort_probes + 1
+  return false
+end
 local M = dofile('mod/barlo-client/main.lua')
 files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"poll_ms":200}'
 for i=1,3 do M.update(0.016); time = time + 0.016 end
 assert(files['barlo_state.json'], 'state should be written')
 assert(files['barlo_state.json']:find('"action_protocol":1', 1, true))
+assert(sort_probes == 0, "existing config must not enable acquisition")
 local original_state_table = B.state_table
 B.state_table = function() return {state='SELECTING_HAND', az={public_run={version=2,known=true}}} end
 time = time + 2.1; M.update(0.016)
@@ -64,6 +71,14 @@ assert(files['barlo_state.json']:find('"action_protocol":2', 1, true), 'known v2
 B.state_table = original_state_table
 time = time + 2.1; M.update(0.016)
 assert(files['barlo_state.json']:find('"action_protocol":1', 1, true), 'unknown journal must retain legacy protocol')
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"auto_sort_evidence":1,"poll_ms":200}'
+time = time + 2.0
+-- A pending command must execute before even considering automatic sorting.
+local ordinary_play = G.FUNCS.play_cards_from_highlighted
+G.FUNCS.play_cards_from_highlighted = function(...)
+  assert(sort_probes == 0, 'pending command must precede evidence acquisition')
+  return ordinary_play(...)
+end
 local sec, frac = math.modf(time)
 local now = os.time() * 1000 + math.floor(frac * 1000 + 0.5)
 files['barlo_cmd.json'] = string.format('{"protocol":1,"id":7,"ts_ms":%d,"action":{"type":"play","cards":[1]},"expected":{"mod_sig":"sig1","phase":"selecting_hand"}}', now)
@@ -74,6 +89,14 @@ assert(files['barlo_cmd_ack.json'], 'ack should be written')
 local ack = require('barlo_client_json').decode(files['barlo_cmd_ack.json'])
 assert(ack.ok == true and ack.id == 7 and ack.settled == true, 'bad ack ' .. files['barlo_cmd_ack.json'])
 assert(files['barlo_state.json']:find('"mod_sig":"sig2"', 1, true), 'state should refresh after action')
+assert(sort_probes > 0, "explicit v1 Play opt-in should enable evidence acquisition")
+G.FUNCS.play_cards_from_highlighted = ordinary_play
+files['barlo_config.json'] = '{"enabled":true,"allow_actions":true,"auto_sort_evidence":2,"poll_ms":200}'
+local probes_before = sort_probes
+time = time + 2.0
+M.update(0.016)
+assert(sort_probes == probes_before, "unknown acquisition version must fail closed")
+
 
 -- Sequence numbers are ignored when the mod signature still matches.
 time = time + 0.05

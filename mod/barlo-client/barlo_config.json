@@ -1,4 +1,5 @@
 {
   "enabled": true,
+  "auto_sort_evidence": false,
   "poll_ms": 200
 }

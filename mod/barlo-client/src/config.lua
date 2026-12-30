@@ -3,6 +3,7 @@
 return {
   enabled = true,
   allow_actions = false,
+  auto_sort_evidence = false,
   ai_runs_count = false,
   poll_ms = 200,
 }

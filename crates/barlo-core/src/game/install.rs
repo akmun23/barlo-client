@@ -106,7 +106,7 @@ pub fn mod_version_supports_actions(version: &str) -> bool {
     )
 }
 
-const DEFAULT_CONFIG: &str = "{\n  \"enabled\": true,\n  \"allow_actions\": false,\n  \"ai_runs_count\": false,\n  \"poll_ms\": 200\n}\n";
+const DEFAULT_CONFIG: &str = "{\n  \"enabled\": true,\n  \"allow_actions\": false,\n  \"ai_runs_count\": false,\n  \"auto_sort_evidence\": false,\n  \"poll_ms\": 200\n}\n";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManifestFile {
@@ -1109,23 +1109,42 @@ pub fn read_mod_config(save_dir: &Path) -> (bool, bool, u32) {
     (enabled, allow_actions, poll)
 }
 
+/// Versioned, explicitly enabled public evidence acquisition. Unknown versions
+/// fail closed until the matching policy/runtime is qualified.
+pub fn read_auto_sort_evidence(save_dir: &Path) -> bool {
+    std::fs::read_to_string(save_dir.join("barlo_config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("auto_sort_evidence").and_then(|v| v.as_u64()))
+        == Some(1)
+}
+
 fn write_mod_config_all(
     save_dir: &Path,
     enabled: bool,
     allow_actions: bool,
     ai_runs_count: bool,
     poll_ms: u32,
+    auto_sort_evidence: bool,
 ) -> Result<()> {
     let poll = poll_ms.clamp(50, 60_000);
+    let auto_sort_evidence = if auto_sort_evidence { "1" } else { "false" };
     let text = format!(
-        "{{\n  \"enabled\": {enabled},\n  \"allow_actions\": {allow_actions},\n  \"ai_runs_count\": {ai_runs_count},\n  \"poll_ms\": {poll}\n}}\n"
+        "{{\n  \"enabled\": {enabled},\n  \"allow_actions\": {allow_actions},\n  \"ai_runs_count\": {ai_runs_count},\n  \"auto_sort_evidence\": {auto_sort_evidence},\n  \"poll_ms\": {poll}\n}}\n"
     );
     write_atomic(&save_dir.join("barlo_config.json"), text.as_bytes())
 }
 
 pub fn write_mod_config(save_dir: &Path, enabled: bool, poll_ms: u32) -> Result<()> {
     let (_, allow_actions, ai_runs_count, _) = read_mod_config_full(save_dir);
-    write_mod_config_all(save_dir, enabled, allow_actions, ai_runs_count, poll_ms)
+    write_mod_config_all(
+        save_dir,
+        enabled,
+        allow_actions,
+        ai_runs_count,
+        poll_ms,
+        read_auto_sort_evidence(save_dir),
+    )
 }
 
 pub fn write_mod_config_full(
@@ -1135,21 +1154,56 @@ pub fn write_mod_config_full(
     poll_ms: u32,
 ) -> Result<()> {
     let (_, _, ai_runs_count, _) = read_mod_config_full(save_dir);
-    write_mod_config_all(save_dir, enabled, allow_actions, ai_runs_count, poll_ms)
+    write_mod_config_all(
+        save_dir,
+        enabled,
+        allow_actions,
+        ai_runs_count,
+        poll_ms,
+        read_auto_sort_evidence(save_dir),
+    )
 }
 
 /// Enable/disable the mod's action-command capability while preserving the
 /// existing state-watch settings.
 pub fn set_mod_actions_allowed(save_dir: &Path, allow_actions: bool) -> Result<()> {
     let (enabled, _, ai_runs_count, poll) = read_mod_config_full(save_dir);
-    write_mod_config_all(save_dir, enabled, allow_actions, ai_runs_count, poll)
+    write_mod_config_all(
+        save_dir,
+        enabled,
+        allow_actions,
+        ai_runs_count,
+        poll,
+        read_auto_sort_evidence(save_dir),
+    )
 }
 
 /// Whether AI-supported runs count toward profile progress, unlocks and
 /// achievements. Disabled by default.
 pub fn set_ai_runs_count(save_dir: &Path, ai_runs_count: bool) -> Result<()> {
     let (enabled, allow_actions, _, poll) = read_mod_config_full(save_dir);
-    write_mod_config_all(save_dir, enabled, allow_actions, ai_runs_count, poll)
+    write_mod_config_all(
+        save_dir,
+        enabled,
+        allow_actions,
+        ai_runs_count,
+        poll,
+        read_auto_sort_evidence(save_dir),
+    )
+}
+
+/// Only a compatible, parity-qualified policy may enable this setting; the
+/// companion mod separately requires Play permission before using it.
+pub fn set_auto_sort_evidence(save_dir: &Path, enabled_version_one: bool) -> Result<()> {
+    let (enabled, allow_actions, ai_runs_count, poll) = read_mod_config_full(save_dir);
+    write_mod_config_all(
+        save_dir,
+        enabled,
+        allow_actions,
+        ai_runs_count,
+        poll,
+        enabled_version_one,
+    )
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

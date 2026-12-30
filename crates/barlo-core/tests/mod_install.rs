@@ -136,6 +136,15 @@ fn config_writes_preserve_allow_actions_flag() {
     assert!(!allow);
     assert!(ai_runs_count);
     assert_eq!(poll, 500);
+    // New acquisition mode is off unless its exact version was authorized.
+    use barlo_core::game::install::{read_auto_sort_evidence, set_auto_sort_evidence};
+    assert!(!read_auto_sort_evidence(&save_dir));
+    set_auto_sort_evidence(&save_dir, true).unwrap();
+    barlo_core::game::install::set_mod_actions_allowed(&save_dir, true).unwrap();
+    write_mod_config(&save_dir, true, 600).unwrap();
+    assert!(read_auto_sort_evidence(&save_dir));
+    set_auto_sort_evidence(&save_dir, false).unwrap();
+    assert!(!read_auto_sort_evidence(&save_dir));
 }
 
 #[test]

@@ -476,9 +476,51 @@ local function code_for(name, e)
   return "use " .. assert(position(G.consumeables, c)) .. " " .. targets(c)
 end
 
+-- Compare the public hand subject independent of its physical permutation.
+-- Object identity tracks slots only. Hidden faces and IDs are never read.
+local function sort_subject()
+  local cards = G.hand and G.hand.cards or {}
+  local subject = {count = #cards, faces = {}, hidden = false, modes = {}}
+  for _, c in ipairs(cards) do
+    if c.facing == "back" then
+      subject.faces[c], subject.hidden = "back", true
+    elseif c.facing == "front" then
+      subject.faces[c] = table.concat({"front", tostring(c.base and c.base.id),
+        tostring(c.base and c.base.suit), tostring(c.config and c.config.center_key)}, "|")
+    else
+      subject.faces[c] = "unknown"
+    end
+  end
+  return subject
+end
+
+local function same_sort_subject(a, b)
+  if not a or a.count ~= b.count then return false end
+  for c, face in pairs(b.faces) do if a.faces[c] ~= face then return false end end
+  return true
+end
+
+local function note_sort(mode)
+  local subject = sort_subject()
+  if not same_sort_subject(run.sort_seen, subject) then run.sort_seen = subject end
+  run.sort_seen.modes[mode] = true
+end
+
 local function observe(name, e)
   sync()
   record(code_for(name, e))
+  -- These publicly chosen consumables can invalidate a previously seen sort
+  -- even when the same physical card remains face-down. Never inspect it.
+  local c = e and e.config and e.config.ref_table
+  local key = c and c.config and c.config.center_key
+  local changes_order = key == "c_strength" or key == "c_death" or
+    key == "c_star" or key == "c_moon" or key == "c_sun" or key == "c_world" or
+    key == "c_sigil" or key == "c_ouija" or key == "c_tower"
+  if name == "play_cards_from_highlighted" or name == "discard_cards_from_highlighted" or
+    changes_order and (name == "use_card" or
+     name == "buy_from_shop" and e.config.id == "buy_and_use") then
+    run.sort_seen = nil
+  end
   if name == "skip_blind" then run.observed_skip = true end
   run.pending_hook, run.pending_buy_use = nil, nil
   local blind = G.GAME.blind
@@ -560,7 +602,14 @@ local function hook(name)
     before.inside = true
     local function finish(...)
       before.inside = false
-      if select(1, ...) == false then invalidate("game action refused: " .. name) end
+      if select(1, ...) == false then
+        invalidate("game action refused: " .. name)
+      elseif run == before and (name == "sort_hand_suit" or name == "sort_hand_value") then
+        local mode = name == "sort_hand_suit" and "suit desc" or "desc"
+        if G.hand and G.hand.config and G.hand.config.sort == mode then
+          if not pcall(note_sort, mode) then invalidate("sort observation refused") end
+        end
+      end
       return ...
     end
     return finish(original(...))
@@ -812,6 +861,79 @@ function B.evidence()
   return {version = 2, known = true, count = #run.events, events = run.events,
     initial_profile = run.initial_profile, initial_sort_id = run.initial_sort_id,
     first_buffoon_art = run.first_buffoon_art or json.null}
+end
+
+-- Public sorting evidence is a reversible observation, not an actor order.
+-- The two vanilla button callbacks are witnessed by the existing journal.
+-- Internal object references establish the restoration permutation only; no
+-- hidden face, sort_id, hidden rank or suit is read to choose it.
+function B.acquire_sort_evidence(allowed)
+  if not allowed or not B.is_settled() or not B.quiet_now() then return false end
+  if not (G and G.hand and G.hand.cards and G.hand.highlighted and G.hand.config and G.FUNCS) then
+    return false
+  end
+  if G.STATE ~= G.STATES.SELECTING_HAND and not B.is_pack_state(G.STATE) then return false end
+  local hand = G.hand
+  local mode = hand.config.sort
+  local rank, suit = G.FUNCS.sort_hand_value, G.FUNCS.sort_hand_suit
+  if (mode ~= "desc" and mode ~= "suit desc") or type(rank) ~= "function" or
+     type(suit) ~= "function" or rank ~= hooks.sort_hand_value or suit ~= hooks.sort_hand_suit then
+    return false
+  end
+  local cards, subject = {unpack(hand.cards)}, sort_subject()
+  if not subject.hidden then
+    if run then run.sort_seen = nil end
+    return false
+  end
+  if not B.evidence().known then return false end
+  local previous = run.sort_seen
+  if same_sort_subject(previous, subject) and previous.modes.desc and previous.modes["suit desc"] then
+    return false
+  end
+  local highlighted, flags = {unpack(hand.highlighted)}, {}
+  local highlight_list = hand.highlighted
+  for _, c in ipairs(cards) do flags[c] = c.highlighted end
+  -- Set the original physical order even if a callback refuses/errors. A
+  -- failure can invalidate evidence, but must never leave the hand rearranged.
+  local function restore()
+    assert(G.hand == hand and #hand.cards == #cards)
+    for i, card in ipairs(cards) do
+      local j = i
+      while j <= #cards and hand.cards[j] ~= card do j = j + 1 end
+      assert(j <= #cards)
+      if j ~= i then table.insert(hand.cards, i, table.remove(hand.cards, j)) end
+    end
+    hand.config.sort = mode
+    if hand.set_ranks then hand:set_ranks() end
+    hand.highlighted = highlight_list
+    for i = #highlight_list, 1, -1 do highlight_list[i] = nil end
+    for i, c in ipairs(highlighted) do highlight_list[i] = c end
+    for _, c in ipairs(cards) do
+      if c.highlighted ~= flags[c] then
+        if type(c.highlight) == "function" then c:highlight(flags[c] == true) end
+        c.highlighted = flags[c]
+      end
+    end
+  end
+  local old_run = run
+  local ok = pcall(function()
+    -- This synchronizes any preceding ordinary drags before the first sort.
+    sync()
+    local first, last = suit, rank
+    local other_mode = "suit desc"
+    if mode == "suit desc" then first, last, other_mode = rank, suit, "desc" end
+    assert(first() ~= false and run == old_run and hand.config.sort == other_mode)
+    assert(last() ~= false and run == old_run and hand.config.sort == mode)
+    -- Snapshot the final sorted order BEFORE restoring so that the ordinary
+    -- move_hand events are meaningful (and do not consume actor reorder gates).
+    sync()
+  end)
+  local restored = pcall(restore)
+  if not ok or not restored or run ~= old_run or not pcall(sync) then
+    invalidate("automatic sort evidence refused")
+    return false
+  end
+  return true
 end
 
 -- Diagnostic only: this prefix was attached to a command whose bridge

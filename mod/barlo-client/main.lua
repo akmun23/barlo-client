@@ -36,6 +36,7 @@ local state = {
   last_ai_marker_check = -1000,
   enabled = config.enabled ~= false,
   allow_actions = false,
+  auto_sort_evidence = false,
   ai_runs_count = config.ai_runs_count == true,
   poll_ms = tonumber(config.poll_ms) or 200,
   last_error = nil,
@@ -56,6 +57,7 @@ local function read_config()
       return love.filesystem.read("barlo_config.json")
     end
   end)
+  state.auto_sort_evidence = false
   if ok and type(text) == "string" and #text > 0 then
     local enabled = text:match('"enabled"%s*:%s*(%a+)')
     if enabled == "false" then
@@ -65,6 +67,9 @@ local function read_config()
     end
     local allow = text:match('"allow_actions"%s*:%s*(%a+)')
     state.allow_actions = allow == "true"
+    -- Version 1 is explicit and off for existing deployments.
+    local decoded_ok, decoded = pcall(json.decode, text)
+    state.auto_sort_evidence = decoded_ok and type(decoded) == "table" and decoded.auto_sort_evidence == 1
     local ai_count = text:match('"ai_runs_count"%s*:%s*(%a+)')
     state.ai_runs_count = ai_count == "true"
     local poll = tonumber(text:match('"poll_ms"%s*:%s*(%d+)'))
@@ -295,6 +300,15 @@ local function control_screen_ready()
   return sok and stable
 end
 
+local function acquire_sort_evidence()
+  if not (state.allow_actions and state.auto_sort_evidence and B.acquire_sort_evidence) then return false end
+  if B.acquire_sort_evidence(true) then
+    state.settled_written = false
+    return true
+  end
+  return false
+end
+
 local function step_action(t)
   local act = state.act
   if not act then return end
@@ -363,6 +377,12 @@ local function step_action(t)
     act.frames = act.frames + 1
     local settled = B.quiet >= 3 or control_screen_ready()
     if act.frames >= 2 and settled then
+      -- A pending command always executes first. Acquire evidence only at its
+      -- settled result, before publishing observations or acknowledging it.
+      if acquire_sort_evidence() and not B.quiet_now() then
+        B.quiet = 0
+        return
+      end
       local wok, werr = write_state(true)
       if not wok then
         write_ack(act.cmd, false, "action ran but state write failed: " .. tostring(werr), true)
@@ -414,8 +434,13 @@ local function update(dt)
       if (dok and decision) or (cok and control) then
         if state.allow_actions then
           local cmd = read_command_file()
-          if cmd and begin_command(cmd) then
-            step_action(t)
+          if cmd then
+            if begin_command(cmd) then
+              step_action(t)
+              return
+            end
+          elseif acquire_sort_evidence() and not B.quiet_now() then
+            B.quiet = 0
             return
           end
         end
