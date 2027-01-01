@@ -410,7 +410,9 @@ fn tags(t: &Tags, out: &mut Vec<(&str, Value)>) {
 			("orbital", tag.orbital_hand.map(HandType::name).into()),
 		])
 	}));
-	let orbital_choices = array(t.orbital_choices.iter().map(|c| {
+	let mut choices: Vec<_> = t.orbital_choices.iter().collect();
+	choices.sort_unstable_by_key(|c| c.ante);
+	let orbital_choices = array(choices.into_iter().map(|c| {
 		let mut fields = vec![("ante", json::number(f64::from(c.ante)))];
 		for slot in BlindSlot::ALL {
 			fields.push((slot.name(), c.hands[slot].map(HandType::name).into()));

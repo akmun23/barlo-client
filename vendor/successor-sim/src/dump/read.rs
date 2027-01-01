@@ -597,6 +597,27 @@ mod tests {
 	}
 
 	#[test]
+	fn orbital_choices_are_written_by_ante_not_visit_order() {
+		let mut game = Game::new_run("TESTSEED", Back::Red, Stake::White);
+		let first = game.tags.orbital_choices[0];
+		// Hieroglyph and Petroglyph lead back to an ante before the first.
+		game.tags.orbital_choices.push(OrbitalChoices {
+			ante: first.ante - 1,
+			hands: PerBlind::all(Some(HandType::Flush)),
+		});
+		let dump = game.to_dump();
+		let antes: Vec<_> = dump["orbital_choices"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|c| c["ante"].as_i64().unwrap())
+			.collect();
+		assert_eq!(antes, [i64::from(first.ante) - 1, i64::from(first.ante)]);
+		assert_eq!(dump["orbital_choices"][0]["Big"].as_str(), Some("Flush"));
+		assert_eq!(read(&dump).unwrap().to_dump(), dump);
+	}
+
+	#[test]
 	fn booster_positions_use_the_original_shop_slots() {
 		let mut game = Game::new_run("H28D9", Back::Red, Stake::White);
 		game.inject(Inject::joker(Joker::Stuntman));
